@@ -75,6 +75,90 @@ static void test_variable_phase(void)
     }
 }
 
+// Every edge briefly returns to its previous state. Include short pulses
+// rejected by the 25 us threshold and bounce that passes that threshold.
+static void test_fast_chatter(void)
+{
+    const unsigned rates[] = {12500,5000,2500,1250};
+    const ContactParams filters[] = {{1000,25,0}, {5000,25,25000}, {18000,25,25000}};
+    const unsigned bounce[][2] = {{16,32}, {80,200}, {120,300}};
+    for (unsigned k = 0; k < 4; ++k)
+    for (unsigned p = 0; p < 3; ++p)
+    for (unsigned b = 0; b < 3; ++b)
+    for (int start = 0; start < 4; ++start)
+    for (int sign = -1; sign <= 1; sign += 2) {
+        Contact s;
+        uint8_t ba = cycle[start];
+        uint32_t t = 0, flush = 127;
+        contact_init(&s, filters[p], ba, t);
+        for (int i = 1; i <= 240; ++i) {
+            // Last waveform: A and B open for 25% and 50% of each cycle.
+            unsigned dt = rates[k];
+            t += b == 2 ? (ba & 1 ? dt/2 : 3*dt/2) : dt;
+            uint8_t next = cycle[(start + sign*i + 240) % 4];
+            for (unsigned j = 0; j < 3; ++j) {
+                uint32_t edge = t + (j ? bounce[b][j-1] : 0);
+                while (flush < edge) {
+                    contact_feed(&s, s.input.raw, flush);
+                    flush += 128;
+                }
+                contact_feed(&s, j == 1 ? ba : next, edge);
+            }
+            ba = next;
+        }
+        contact_feed(&s, ba, t + 100000);
+        assert(!s.input.invalid && !s.input.overflow);
+        assert(s.motion.positive == (sign > 0 ? 240u : 0u));
+        assert(s.motion.negative == (sign < 0 ? 240u : 0u));
+    }
+}
+
+static void feed_rebound(Contact *s, ContactParams params, int sign,
+                         uint32_t start, unsigned interval,
+                         unsigned bounce_a, unsigned bounce_b)
+{
+    uint8_t ba = cycle[0];
+    uint32_t t = start;
+    contact_init(s, params, ba, t);
+    for (unsigned i = 1; i <= 240; ++i) {
+        t += interval;
+        uint8_t next = cycle[(sign * (int)i + 240) % 4];
+        contact_feed(s, next, t);
+        contact_feed(s, ba, t + bounce_a);
+        contact_feed(s, next, t + bounce_b);
+        ba = next;
+    }
+    contact_feed(s, ba, t + 100000u);
+}
+
+static void test_burst_boundary(void)
+{
+    for (unsigned p = 0; p < 2; ++p)
+    for (int sign = -1; sign <= 1; sign += 2) {
+        Contact s;
+        feed_rebound(&s, preset[p], sign, 0, 1250, 120, 600);
+        assert(!s.input.invalid && !s.input.overflow);
+        assert(s.motion.positive == (sign > 0 ? 240u : 0u));
+        assert(s.motion.negative == (sign < 0 ? 240u : 0u));
+
+        feed_rebound(&s, preset[p], sign, 0, 1250, 120, 601);
+        assert(s.motion.positive < 240 && s.motion.negative < 240);
+    }
+}
+
+static void test_fast_wrap(void)
+{
+    for (unsigned p = 0; p < 2; ++p)
+    for (int sign = -1; sign <= 1; sign += 2) {
+        Contact s;
+        feed_rebound(&s, preset[p], sign, UINT32_MAX - 50000u,
+                     1250, 120, 300);
+        assert(!s.input.invalid && !s.input.overflow);
+        assert(s.motion.positive == (sign > 0 ? 240u : 0u));
+        assert(s.motion.negative == (sign < 0 ? 240u : 0u));
+    }
+}
+
 static void test_chatter(void)
 {
     Contact s;
@@ -100,6 +184,17 @@ static void test_chatter(void)
     contact_feed(&s, 0, 300);
     assert(!contact_feed(&s, 0, 100000));
     assert(s.input.invalid == 1);
+    // Chatter on A alone cannot establish motion.
+    contact_init(&s, preset[1], 0, 0);
+    for (unsigned i = 1; i <= 80; ++i) {
+        uint32_t t = i * 1250;
+        uint8_t a = i & 1;
+        contact_feed(&s, a, t);
+        contact_feed(&s, a ^ 1, t + 80);
+        contact_feed(&s, a, t + 200);
+    }
+    contact_feed(&s, 0, 200000);
+    assert(!s.motion.positive && !s.motion.negative);
 }
 
 // A DMA block ending at 1535 us knows nothing about the sample at 1536.
@@ -277,6 +372,9 @@ int main(int argc, char **argv)
     printf("Contact %zu bytes, ContactCal %zu bytes\n", sizeof(Contact), sizeof(ContactCal));
     test_clean();
     test_variable_phase();
+    test_fast_chatter();
+    test_burst_boundary();
+    test_fast_wrap();
     test_chatter();
     test_deadline();
     test_search();

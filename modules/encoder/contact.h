@@ -24,7 +24,16 @@ typedef struct {
 } ContactPin;
 
 typedef struct {
+    uint32_t start[3];
+    int8_t step[3];
+    uint8_t pin_mask;         // 最近一次变化涉及的引脚
+    uint8_t bounce_history;   // 最近三组的回跳标志
+    uint8_t same_direction;   // 连续同向组计数
+} ContactBurst;
+
+typedef struct {
     ContactPin pin[2];
+    ContactBurst burst;
     uint32_t history[4], invalid;
     int8_t step[4];
     uint8_t raw, filtered, used, clean_intervals;

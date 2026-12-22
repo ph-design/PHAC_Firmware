@@ -120,6 +120,60 @@ for (const dt of [625,1250,2500,5000,12500,20000]) {
     if (dt>=5000) assert.deepEqual(last(both), [0,0]);
   }
 }
+// A short bounce at every edge must not hide a full quadrature sequence.
+for (const dt of [12500,5000,2500,1250]) {
+  for (const [a,b] of [[16,32],[80,200],[120,300]]) {
+    for (const d of [-1,1]) for (let start=0;start<4;start++) {
+      let t=0, prev=quadrature[start];
+      const path=[[0,prev,prev,0]];
+      for (let i=1;i<=240;i++) {
+        const next=quadrature[(start+i*d)&3];
+        t+=b===300 ? (prev&1 ? dt/2 : 3*dt/2) : dt;
+        path.push([t,next,next,0],[t+a,prev,prev,0],[t+b,next,next,0]);
+        prev=next;
+      }
+      for (const preset of [sim.firmware,sim.uniform]) {
+        for (const axis of run(path,preset).axes)
+          assert.deepEqual([axis.net,axis.accepted,axis.invalid],[240*d,240,0]);
+      }
+    }
+  }
+}
+const bouncePath=(d,start,offsets,dt=1250)=>{
+  let t=0, prev=quadrature[start], path=[[0,prev,prev,0]];
+  for (let i=1;i<=240;i++) {
+    const next=quadrature[(start+i*d+2400)&3];
+    t+=dt;
+    let state=next;
+    path.push([t,state,state,0]);
+    for (const offset of offsets) {
+      state=state===next?prev:next;
+      path.push([t+offset,state,state,0]);
+    }
+    prev=next;
+  }
+  return path;
+};
+// The grouping window is inclusive at 600 us; a return at 601 us must not
+// recover a full turn. Multiple rebounds crossing the window also stay invalid.
+for (const tail of [600,601]) for (const d of [-1,1]) for (let start=0;start<4;start++) {
+  const axes=run(bouncePath(d,start,[120,tail]),sim.uniform).axes;
+  if (tail===600) {
+    for (const axis of axes) assert.deepEqual([axis.net,axis.accepted,axis.invalid],[240*d,240,0]);
+  } else {
+    for (const axis of axes) assert(Math.abs(axis.net)<10 && axis.accepted<10);
+  }
+}
+for (const d of [-1,1]) {
+  const axes=run(bouncePath(d,0,[120,300,600,650]),sim.uniform).axes;
+  for (const axis of axes) assert.deepEqual([axis.net,axis.accepted,axis.invalid],[0,0,0]);
+}
+const singlePin=[[0,0,0,0]];
+for (let i=1;i<=80;i++) {
+  const t=i*1250, a=i&1;
+  singlePin.push([t,a,a,0],[t+80,a^1,a^1,0],[t+200,a,a,0]);
+}
+assert.deepEqual(run(singlePin,sim.uniform).axes.map(a=>a.accepted),[0,0]);
 const flip=[[0,3,3,0],[1000,1,1,0],[17000,3,3,0],[32000,1,1,0]];
 assert.deepEqual(run(flip,sim.uniform).axes.map(a=>a.accepted),[1,1]);
 assert.deepEqual(run(flip.slice(0,3),sim.uniform).axes.map(a=>a.net),[0,0]);

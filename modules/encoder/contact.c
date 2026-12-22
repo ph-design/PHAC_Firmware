@@ -5,7 +5,13 @@
 static const int8_t step[16] = {0,-1,1,0, 1,0,0,-1, -1,0,0,1, 0,1,-1,0};
 static const uint16_t gaps[CONTACT_GAPS] = {0,500,1000,2000,3500,5000,7500,10000,13500,18000,22000};
 static const uint16_t waits[CONTACT_WAITS] = {0,10000,25000};
-enum { CLEAN_INTERVALS = 8, REST_US = 100000 };
+enum {
+    CLEAN_INTERVALS = 8,
+    REST_US = 100000,
+    BURST_US = 600, // 同相回跳归组窗口
+    // 最快额定转速下相邻真实步仍大于 600 us，允许用短回跳归组恢复方向。
+    FAST_EDGE_MIN_US = 600,
+};
 
 static unsigned index_at(const ContactPin *p, unsigned offset)
 {
@@ -41,6 +47,49 @@ static bool clean_fast(const ContactInput *in, const ContactPin *p)
     return min >= 300 && max <= 3u * min;
 }
 
+// 同相 600 us 内的一次回跳按净方向判定，不改变原始边沿
+static void group_step(ContactInput *in, uint8_t changed, uint32_t now)
+{
+    ContactBurst *b = &in->burst;
+    int8_t d = in->step[3];
+    if (changed == b->pin_mask && now - b->start[2] <= BURST_US) {
+        b->step[2] = b->step[2] ? 0 : d;
+        if ((b->bounce_history & 1u) && !b->step[2]) b->same_direction = 0;
+        b->bounce_history |= 1;
+        return;
+    }
+    // 密集抖动后等待静止或两个完整同向周期
+    if (!d) b->same_direction = 0;
+    else if (!in->used || now - in->history[2] >= REST_US) b->same_direction = CLEAN_INTERVALS;
+    else if (!b->step[2] || now - b->start[2] < BURST_US) b->same_direction = 0;
+    else if (b->same_direction < CLEAN_INTERVALS) {
+        b->same_direction = b->step[2] == d ? b->same_direction + 1 : 0;
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        b->start[i] = b->start[i + 1];
+        b->step[i] = b->step[i + 1];
+    }
+    b->start[2] = now;
+    b->step[2] = d;
+    b->pin_mask = changed;
+    b->bounce_history = (uint8_t)((b->bounce_history << 1) & 7u);
+}
+
+// 三次连续同向正交跳变，且首次跳变对应当前待合并的开路边沿
+static bool grouped_fast(const ContactBurst *burst, const ContactPin *p)
+{
+    const int8_t *d = burst->step;
+    if (burst->same_direction < CLEAN_INTERVALS || !burst->bounce_history || !p->count ||
+        !d[0] || d[0] != d[1] || d[0] != d[2]) return false;
+    const uint32_t *t = burst->start;
+    uint32_t release = p->edge[index_at(p, p->count - 1)];
+    // 无符号差值同时覆盖 32 位时间回绕；release 早于 t[0] 会得到大值而被拒绝。
+    uint32_t release_age = release - t[0];
+    uint32_t a = t[1] - t[0], b = t[2] - t[1];
+    uint32_t small = a < b ? a : b, large = a > b ? a : b;
+    return release_age <= BURST_US && small >= FAST_EDGE_MIN_US && large <= 3u * small;
+}
+
 // 低电平达到最小脉宽后，合并同一相的短暂断开
 static void close_pin(ContactInput *in, ContactPin *p)
 {
@@ -63,6 +112,8 @@ static void sample(ContactInput *in, uint8_t ba, uint32_t now)
         }
         in->history[3] = now;
         in->step[3] = step[4 * in->raw + ba];
+        // 较短合并窗已由普通去抖处理；较长合并窗才需要按回跳组恢复方向。
+        if (in->params.close_us > BURST_US) group_step(in, changed, now);
         // 两相同时跳变或间隔过短后，静止或连续两个同向正交周期可恢复
         uint32_t dt = now - in->history[2];
         if (!in->step[3]) in->clean_intervals = 0;
@@ -85,7 +136,7 @@ static void sample(ContactInput *in, uint8_t ba, uint32_t now)
         } else {
             p->pending = true;
             p->from = now;
-            p->fast = clean_fast(in, p);
+            p->fast = clean_fast(in, p) || grouped_fast(&in->burst, p);
             if (!in->params.pulse_us) close_pin(in, p);
         }
     }

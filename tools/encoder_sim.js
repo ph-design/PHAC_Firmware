@@ -12,6 +12,9 @@
   const uniform = Object.freeze({...firmware, closeXUs:5000, closeYUs:18000, reverseUs:25000});
   // Previous BA * 4 + current BA. See ec11.pio and replay_pio.py.
   const STEP = [0,-1,1,0, 1,0,0,-1, -1,0,0,1, 0,1,-1,0];
+  // 与 modules/encoder/contact.c 的 BURST_US、FAST_EDGE_MIN_US 保持同步。
+  const BURST_US = 600;
+  const FAST_EDGE_MIN_US = 600;
   const CYCLES = [7,8,10,7, 10,7,7,8, 8,7,7,10, 7,10,7,6];
   const TICK = 30319; // 0.01 us units, original RP2040 divider
   const V1 = Array(6).fill(1000);
@@ -28,6 +31,8 @@
       let low = !(rows[first][axis] & mask), from = rows[first][0];
       let atStart = low, release = -1, fast = false;
       let prev = rows[first][axis], history = [], clean = 0;
+      const groups = [];
+      let sameDirection = 0;
       for (let i = first+1; i <= end; i++) {
         const t = i < end ? rows[i][0] : stop;
         const state = i < end ? rows[i][axis] : prev;
@@ -35,6 +40,23 @@
         if (i < end) {
           const step = STEP[prev * 4 + state];
           const last = history.at(-1);
+          // Same-pin bounce affects direction evidence only. Keep the actual
+          // edges for pulse rejection and for the open-contact gap below.
+          if (o.mode === "v120final" && gap > BURST_US) {
+            const changed = prev ^ state, group = groups.at(-1);
+            if (group && changed === group.pinMask && t-group.t <= BURST_US) {
+              group.d = group.d ? 0 : step;
+              if (group.bounced && !group.d) sameDirection = 0;
+              group.bounced = true;
+            } else {
+              if (!step) sameDirection = 0;
+              else if (!last || t-last[0] >= 100000) sameDirection = 8;
+              else if (!group.d || t-group.t < BURST_US) sameDirection = 0;
+              else if (sameDirection < 8) sameDirection = group.d === step ? sameDirection+1 : 0;
+              groups.push({t, pinMask:changed, d:step, bounced:false});
+              if (groups.length > 3) groups.shift();
+            }
+          }
           if (!step) clean = 0;
           else if (!last || t-last[0] >= 100000) clean = 8;
           else if (t-last[0] < o.pulseUs || (clean < 8 && last[1] !== step)) clean = 0;
@@ -57,6 +79,12 @@
             fast = d && d === e && e === f && (
               (o.mode === "v120final" && clean === 8) ||
               ((initial || history[0][1] === d) && small >= 300 && large <= 3*small));
+          }
+          if (!fast && release >= 0 && sameDirection === 8 && groups.length === 3) {
+            const [a,b,c] = groups, offset = changes[release][0]-a.t;
+            const small = Math.min(b.t-a.t,c.t-b.t), large = Math.max(b.t-a.t,c.t-b.t);
+            fast = (a.bounced || b.bounced || c.bounced) && a.d && a.d === b.d && b.d === c.d &&
+              offset >= 0 && offset <= BURST_US && small >= FAST_EDGE_MIN_US && large <= 3*small;
           }
         } else if (low && ((state & mask) || i === end)) {
           low = false;
