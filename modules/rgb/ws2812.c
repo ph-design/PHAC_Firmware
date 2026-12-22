@@ -10,18 +10,13 @@ static uint offset;
 static uint32_t pixel_buffer[NUM_PIXELS];
 static uint32_t dma_buffer[NUM_PIXELS];
 static int dma_chan;
-static dma_state_t dma_state = DMA_IDLE;
-static uint32_t last_update_time = 0;
+static enum { IDLE, SENDING, LATCHING } state;
+static bool dirty;
+static uint32_t fifo_empty_us;
 static float current_brightness = 1.0f;
 
-void __isr dma_complete_handler(void)
-{
-    if (dma_channel_get_irq0_status(dma_chan))
-    {
-        dma_channel_acknowledge_irq0(dma_chan);
-        dma_state = DMA_COMPLETE;
-    }
-}
+// Allow 30 us for the last 24 bits after TX FIFO empties
+enum { LAST_PIXEL_US = 30, RESET_LOW_US = 320 };
 
 void ws2812_init(void)
 {
@@ -48,57 +43,35 @@ void ws2812_init(void)
         false
     );
 
-    dma_channel_set_irq0_enabled(dma_chan, true);
-    irq_set_exclusive_handler(DMA_IRQ_0, dma_complete_handler);
-    irq_set_enabled(DMA_IRQ_0, true);
+    state = IDLE;
 }
 
 void ws2812_cleanup(void)
 {
+    dma_channel_abort(dma_chan);
     dma_channel_unclaim(dma_chan);
     pio_remove_program_and_unclaim_sm(&ws2812_program, pio, sm, offset);
 }
 
-uint32_t *ws2812_get_buffer(void)
+void ws2812_service(void)
 {
-    return pixel_buffer;
-}
-
-void ws2812_update_buffer(void)
-{
-    memcpy(dma_buffer, pixel_buffer, NUM_PIXELS * sizeof(uint32_t));
-}
-
-void ws2812_start_transfer(void)
-{
-    if (dma_state != DMA_IDLE)
-        return;
-
-    while (!pio_sm_is_tx_fifo_empty(pio, sm))
+    if (state == SENDING)
     {
-        tight_loop_contents();
+        if (dma_channel_is_busy(dma_chan) || !pio_sm_is_tx_fifo_empty(pio, sm)) return;
+        fifo_empty_us = time_us_32();
+        state = LATCHING;
     }
-
+    if (state == LATCHING)
+    {
+        if (time_us_32() - fifo_empty_us < LAST_PIXEL_US + RESET_LOW_US) return;
+        state = IDLE;
+    }
+    if (!dirty) return;
+    // Update the DMA buffer only when idle
+    memcpy(dma_buffer, pixel_buffer, sizeof(dma_buffer));
+    dirty = false;
+    state = SENDING;
     dma_channel_set_read_addr(dma_chan, dma_buffer, true);
-    dma_state = DMA_TRANSFERRING;
-}
-
-bool ws2812_is_busy(void)
-{
-    return dma_state != DMA_IDLE;
-}
-
-dma_state_t ws2812_get_dma_state(void)
-{
-    return dma_state;
-}
-
-void ws2812_update_state(void)
-{
-    if (dma_state == DMA_COMPLETE)
-    {
-        dma_state = DMA_IDLE;
-    }
 }
 
 static uint32_t adjusted_rgb_to_grb(uint8_t r, uint8_t g, uint8_t b)
@@ -115,7 +88,11 @@ void set_button_color(uint index, uint8_t r, uint8_t g, uint8_t b)
 {
     if (index < NUM_PIXELS)
     {
-        pixel_buffer[index] = adjusted_rgb_to_grb(r, g, b);
+        uint32_t pixel = adjusted_rgb_to_grb(r, g, b);
+        if (pixel_buffer[index] != pixel) {
+            pixel_buffer[index] = pixel;
+            dirty = true;
+        }
     }
 }
 
@@ -128,6 +105,7 @@ void ws2812_set_brightness(float brightness)
 void clear_pixels(void)
 {
     memset(pixel_buffer, 0, NUM_PIXELS * sizeof(uint32_t));
+    dirty = true;
 }
 
 

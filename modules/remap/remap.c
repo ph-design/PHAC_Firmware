@@ -1,60 +1,72 @@
-// remap.c
 #include "remap.h"
+#include "hardware/flash.h"
 #include "ws2812.h"
 #include <string.h>
 
 static RemapConfig current_config;
 
+static void default_macro(RemapConfig *cfg)
+{
+    cfg->start_macro_enabled = false;
+    cfg->start_macro_trigger_key = HID_KEY_TAB;
+    for (unsigned i = 0; i < 4; ++i)
+        cfg->start_macro_password[i] = (uint8_t)(i + 1);
+}
+
+static void defaults(RemapConfig *cfg)
+{
+    memset(cfg, 0, sizeof(*cfg));
+    memcpy(cfg->keymap_keyboard, default_keymap_keyboard_mode, sizeof(cfg->keymap_keyboard));
+    memcpy(cfg->keymap_gamepad, default_keymap_gamepad_mode, sizeof(cfg->keymap_gamepad));
+    memcpy(cfg->button_colors, default_button_colors, sizeof(cfg->button_colors));
+    cfg->brightness = (float)DEFAULT_BRIGHTNESS;
+    cfg->anim_speed = DEFAULT_ANIM_SPEED;
+    default_macro(cfg);
+}
+
+static bool valid_protection(uint16_t ms)
+{
+    return ms == 0 || ms == 100 || ms == 250 || ms == 500;
+}
+
+static bool valid_digits(const uint8_t digits[4])
+{
+    for (unsigned i = 0; i < 4; ++i)
+        if (digits[i] > 9) return false;
+    return true;
+}
+
+static void load_config(RemapConfig *cfg)
+{
+    uint8_t raw[sizeof(*cfg)];
+    bool legacy;
+    if (!config_store_load_versioned(REMAP_CONFIG_OFFSET, REMAP_BACKUP_OFFSET, raw,
+                                     sizeof(raw), &legacy) ||
+        raw[offsetof(RemapConfig, start_macro_enabled)] > 1) {
+        defaults(cfg);
+        return;
+    }
+    // Clear legacy padding
+    memcpy(cfg, raw, sizeof(*cfg));
+    cfg->reserved = 0;
+    memset(cfg->tail, 0, sizeof(cfg->tail));
+    if (!(cfg->brightness >= 0 && cfg->brightness <= 1))
+        cfg->brightness = (float)DEFAULT_BRIGHTNESS;
+    for (unsigned i = 0; i < BUTTON_COUNT; ++i)
+        if (cfg->keymap_gamepad[i] >= 32)
+            cfg->keymap_gamepad[i] = default_keymap_gamepad_mode[i];
+    if (!valid_protection(cfg->start_protection_ms)) cfg->start_protection_ms = 0;
+    // Firmware 1.0.0 had no macro settings
+    if ((legacy && !cfg->start_macro_enabled && !cfg->start_macro_trigger_key &&
+         !memcmp(cfg->start_macro_password, "\0\0\0\0", 4)) ||
+        !valid_digits(cfg->start_macro_password))
+        default_macro(cfg);
+    if (!cfg->start_macro_trigger_key) cfg->start_macro_trigger_key = HID_KEY_TAB;
+}
+
 void remap_init(void)
 {
-    const StoredConfig *stored = (const StoredConfig *)(XIP_BASE + REMAP_CONFIG_OFFSET);
-
-    if (stored->magic == FLASH_CONFIG_MAGIC)
-    {
-        // Load configuration from flash
-        memcpy(&current_config, &stored->config, sizeof(RemapConfig));
-        
-        // Validate START protection time, reset if invalid
-        if (current_config.start_protection_ms != 0 && 
-            current_config.start_protection_ms != 100 && 
-            current_config.start_protection_ms != 250 && 
-            current_config.start_protection_ms != 500)
-        {
-            current_config.start_protection_ms = 0;
-        }
-        
-        // Validate password digits (0-9), reset if invalid
-        for (int i = 0; i < 4; i++)
-        {
-            if (current_config.start_macro_password[i] > 9)
-            {
-                current_config.start_macro_password[i] = i + 1; // Reset to 1,2,3,4
-            }
-        }
-    }
-    else
-    {
-        // Use default configuration
-        memcpy(current_config.keymap_keyboard, default_keymap_keyboard_mode,
-               sizeof(default_keymap_keyboard_mode));
-        memcpy(current_config.keymap_gamepad, default_keymap_gamepad_mode,
-               sizeof(default_keymap_gamepad_mode));
-        memcpy(current_config.button_colors, default_button_colors,
-               sizeof(default_button_colors));
-        current_config.brightness = DEFAULT_BRIGHTNESS;
-        current_config.anim_speed = DEFAULT_ANIM_SPEED;
-        
-        // Default START button settings
-        current_config.start_protection_ms = 0;  // Disabled by default
-        current_config.start_macro_enabled = false;
-        current_config.start_macro_trigger_key = HID_KEY_TAB;  // Default: Tab key
-        current_config.start_macro_password[0] = 1;  // Default: 1234
-        current_config.start_macro_password[1] = 2;
-        current_config.start_macro_password[2] = 3;
-        current_config.start_macro_password[3] = 4;
-    }
-
-    // Apply configuration
+    load_config(&current_config);
     ws2812_set_brightness(current_config.brightness);
 }
 
@@ -65,190 +77,75 @@ const RemapConfig *remap_get_config(void)
 
 void remap_get_raw_config(uint8_t *buffer, size_t max_len)
 {
-    const RemapConfig *config = remap_get_config();
-    size_t copy_len = sizeof(RemapConfig);
-
-    if (copy_len > max_len)
-        copy_len = max_len;
-    memcpy(buffer, config, copy_len);
-
-    if (copy_len < max_len)
-    {
-        memset(buffer + copy_len, 0, max_len - copy_len);
-    }
+    size_t n = sizeof(current_config);
+    if (n > max_len) n = max_len;
+    memcpy(buffer, &current_config, n);
+    memset(buffer + n, 0, max_len - n);
 }
 
 void remap_get_firmware_version(uint8_t *buffer, size_t max_len)
 {
-    const char version_info[] = FIRMWARE_VERSION "-" COMPILE_TIMESTAMP;
-    size_t version_len = strlen(version_info);
-    
-    if (version_len > max_len)
-        version_len = max_len;
-    
-    memcpy(buffer, version_info, version_len);
-    
-    if (version_len < max_len)
-    {
-        memset(buffer + version_len, 0, max_len - version_len);
-    }
+    static const char version[] = FIRMWARE_VERSION "-" COMPILE_TIMESTAMP;
+    size_t n = sizeof(version) - 1;
+    if (n > max_len) n = max_len;
+    memcpy(buffer, version, n);
+    memset(buffer + n, 0, max_len - n);
 }
 
 bool remap_process_command(const uint8_t *data, uint16_t len)
 {
-    if (len < 2)
+    if (len < 2 || len < 2 + data[1]) return false;
+    const uint8_t *p = data + 2;
+    uint8_t n = data[1];
+    RemapConfig next = current_config;
+    switch (data[0]) {
+    case 0x01:
+        if (n != BUTTON_COUNT) return false;
+        memcpy(next.keymap_keyboard, p, n);
+        break;
+    case 0x02:
+        if (n != BUTTON_COUNT) return false;
+        for (unsigned i = 0; i < n; ++i)
+            if (p[i] >= 32) return false;
+        memcpy(next.keymap_gamepad, p, n);
+        break;
+    case 0x03:
+        if (n != sizeof(next.button_colors)) return false;
+        memcpy(next.button_colors, p, n);
+        break;
+    case 0x04:
+        if (n != 1) return false;
+        next.brightness = p[0] / 255.0f;
+        break;
+    case 0x05:
+        if (n != 2) return false;
+        next.anim_speed = (uint16_t)((p[0] << 8) | p[1]);
+        break;
+    case 0x06:
+        if (n) return false;
+        defaults(&next);
+        break;
+    case 0x07:
+        if (n) return false;
+        break;
+    case 0x08:
+        if (n != 2) return false;
+        next.start_protection_ms = (uint16_t)((p[0] << 8) | p[1]);
+        if (!valid_protection(next.start_protection_ms)) return false;
+        break;
+    case 0x09:
+        if (n != 6 || p[0] > 1 || !valid_digits(p + 2)) return false;
+        next.start_macro_enabled = p[0] != 0;
+        next.start_macro_trigger_key = p[1] ? p[1] : HID_KEY_TAB;
+        memcpy(next.start_macro_password, p + 2, 4);
+        break;
+    default:
         return false;
-    uint8_t cmd_type = data[0];
-    uint8_t cmd_len = data[1];
-
-    if (len < (2 + cmd_len))
-        return false;
-
-    const uint8_t *payload = data + 2;
-
-    switch (cmd_type)
-    {
-    case 0x01: // Remap keyboard key value
-        if (cmd_len == BUTTON_COUNT)
-        {
-            memcpy(current_config.keymap_keyboard, payload, BUTTON_COUNT);
-            return true;
-        }
-        break;
-
-    case 0x02: // Remap gamepad key value
-        if (cmd_len == BUTTON_COUNT)
-        {
-            memcpy(current_config.keymap_gamepad, payload, BUTTON_COUNT);
-            return true;
-        }
-        break;
-
-    case 0x03: // Set RGB color
-        if (cmd_len == BUTTON_COUNT * 3)
-        {
-            for (int i = 0; i < BUTTON_COUNT; i++)
-            {
-                current_config.button_colors[i].r = payload[i * 3];
-                current_config.button_colors[i].g = payload[i * 3 + 1];
-                current_config.button_colors[i].b = payload[i * 3 + 2];
-            }
-            return true;
-        }
-        break;
-
-    case 0x04: // Set brightness
-        if (cmd_len == 1)
-        {
-            current_config.brightness = payload[0] / 255.0f;
-            ws2812_set_brightness(current_config.brightness);
-            return true;
-        }
-        break;
-
-    case 0x05: // Set animation speed
-        if (cmd_len == 2)
-        {
-            current_config.anim_speed = (payload[0] << 8) | payload[1];
-            return true;
-        }
-        break;
-
-    case 0x06: // Restore default settings
-        if (cmd_len == 0)
-        {
-            // Restore keyboard mapping
-            memcpy(current_config.keymap_keyboard, default_keymap_keyboard_mode,
-                   sizeof(default_keymap_keyboard_mode));
-            // Restore gamepad mapping
-            memcpy(current_config.keymap_gamepad, default_keymap_gamepad_mode,
-                   sizeof(default_keymap_gamepad_mode));
-            // Restore button colors
-            memcpy(current_config.button_colors, default_button_colors,
-                   sizeof(default_button_colors));
-            // Restore brightness and animation speed
-            current_config.brightness = DEFAULT_BRIGHTNESS;
-            current_config.anim_speed = DEFAULT_ANIM_SPEED;
-            
-            // Restore START button settings
-            current_config.start_protection_ms = 0;
-            current_config.start_macro_enabled = false;
-            current_config.start_macro_trigger_key = HID_KEY_TAB;
-            current_config.start_macro_password[0] = 1;
-            current_config.start_macro_password[1] = 2;
-            current_config.start_macro_password[2] = 3;
-            current_config.start_macro_password[3] = 4;
-
-            // Apply brightness setting
-            ws2812_set_brightness(current_config.brightness);
-
-            // Save to Flash
-            remap_save_config();
-
-            return true;
-        }
-        break;
-
-    case 0x07: // Save current configuration
-        if (cmd_len == 0)   
-        {
-            remap_save_config();
-            return true;
-        }
-        break;
-
-    case 0x08: // Set START button protection time
-        if (cmd_len == 2)
-        {
-            uint16_t protection_ms = (payload[0] << 8) | payload[1];
-            // Validate protection time: 0, 100, 250, or 500 ms
-            if (protection_ms == 0 || protection_ms == 100 || 
-                protection_ms == 250 || protection_ms == 500)
-            {
-                current_config.start_protection_ms = protection_ms;
-                return true;
-            }
-        }
-        break;
-
-    case 0x09: // Configure START macro
-        // Format: [enabled(1byte), trigger_key(1byte), digit1, digit2, digit3, digit4]
-        if (cmd_len == 6)
-        {
-            current_config.start_macro_enabled = payload[0] != 0;
-            current_config.start_macro_trigger_key = payload[1];
-            
-            // Validate password digits (1-9 and 0)
-            for (int i = 0; i < 4; i++)
-            {
-                if (payload[2 + i] >= 0 && payload[2 + i] <= 9)
-                {
-                    current_config.start_macro_password[i] = payload[2 + i];
-                }
-                else
-                {
-                    return false; // Invalid digit
-                }
-            }
-            return true;
-        }
-        break;
     }
 
-    return false;
-}
-
-void remap_save_config(void)
-{
-    StoredConfig stored = {
-        .magic = FLASH_CONFIG_MAGIC,
-        .config = current_config};
-
-    uint8_t sector[FLASH_SECTOR_SIZE] = {0};
-    memcpy(sector, &stored, sizeof(StoredConfig));
-
-    uint32_t ints = save_and_disable_interrupts();
-    flash_range_erase(REMAP_CONFIG_OFFSET, FLASH_SECTOR_SIZE);
-    flash_range_program(REMAP_CONFIG_OFFSET, sector, FLASH_SECTOR_SIZE);
-    restore_interrupts(ints);
+    if (!config_store_save(REMAP_CONFIG_OFFSET, REMAP_BACKUP_OFFSET, &next, sizeof(next)))
+        return false;
+    current_config = next;
+    ws2812_set_brightness(current_config.brightness);
+    return true;
 }

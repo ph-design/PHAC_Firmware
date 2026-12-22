@@ -7,44 +7,18 @@
 #include "hardware/gpio.h"
 #include "pico/bootrom.h"
 #include "hardware/flash.h"
-#include "modules/encoder/ec11.h"
+#include "modules/encoder/knob_output.h"
+#include "modules/encoder/knobs.h"
 #include "modules/debounce/debounce.h"
 #include "modules/rgb/ws2812.h"
 #include "modules/remap/remap.h"
-#include "math.h"
+#include "modules/remap/config_store.h"
 #include "ws2812.pio.h"
 #include "config.h"
 
 //--------------------------------------------------------------------+
 // Hardware Configuration
 //--------------------------------------------------------------------+
-
-// Debounce default 5ms
-#define DEBOUNCE_TIME_US 5000
-
-// Button configurations
-#define BUTTON_COUNT 7
-#define BTN_BTA 6
-#define BTN_BTB 5
-#define BTN_BTC 4
-#define BTN_BTD 3
-#define BTN_FXL 2
-#define BTN_START 1
-#define BTN_FXR 0
-
-// Encoder configurations
-#define ENCODER_X_PIN_A 9
-#define ENCODER_X_PIN_B 10
-#define ENCODER_Y_PIN_A 7
-#define ENCODER_Y_PIN_B 8
-
-// WS2812 LED configurations
-#define DEFAULT_BRIGHTNESS 0.1 // 10% brightness
-#define RGB_COUNT 7
-#define IS_RGBW false
-
-
-#define CLAMP(x, min, max) ((x) < (min) ? (min) : ((x) > (max) ? (max) : (x)))
 
 // System operation modes
 typedef enum
@@ -56,18 +30,8 @@ typedef enum
 
 typedef struct
 {
-	uint32_t magic;
-	SystemMode mode;
-} SystemConfig;
-
-
-typedef struct
-{
 	DebounceState debounce;
-	EC11_Encoder encoder_x;
-	EC11_Encoder encoder_y;
 	uint8_t button_pins[BUTTON_COUNT];
-	SystemMode current_mode;
 } AppState;
 
 typedef struct
@@ -101,28 +65,22 @@ enum
 
 static uint32_t blink_interval_ms = BLINK_NOT_MOUNTED;
 static bool led_state = false;
-static char response_buf[64];
+static PhacKeyboardReport last_keyboard;
+static bool keyboard_dirty = true;
+static bool release_keyboard, release_gamepad;
 
 void led_blinking_task(void);
 
-// Mouse parameters
-#define ENCODER_BASE_SENSITIVITY 5	   // Base encoder sensitivity
-#define MOUSE_SENSITIVITY_MULTIPLIER 2 // Mouse movement multiplier
-#define GAMEPAD_SENSITIVITY 10		   // Gamepad axis sensitivity
-#define SMOOTHING_FACTOR 6.0f		   // Smoothing factor for mouse movement
-#define MAIN_LOOP_INTERVAL_MS 0.1	   // HID report interval
-
-// HID Report Echo variables
-static uint8_t received_data[64];
-static uint8_t received_report_id = 0;
-static uint8_t received_itf = 0;
-static uint16_t received_size = 0;
-static bool send_response = false;
+// Raw HID response queue
+_Static_assert(sizeof(RemapConfig) == 52, "Unexpected PH-AC config ABI");
+_Static_assert(CFG_TUD_HID_EP_BUFSIZE == 64, "Unexpected Raw HID size");
+enum { REPLY_COUNT = 8 };
+static uint8_t replies[REPLY_COUNT][CFG_TUD_HID_EP_BUFSIZE];
+static unsigned reply_head, reply_count;
 
 //--------------------------------------------------------------------+
 // Globals
 //--------------------------------------------------------------------+
-EC11_Encoder encoder_x, encoder_y;
 
 // Application state and keymap
 static AppState app = {
@@ -133,51 +91,30 @@ static AppState app = {
 		BTN_BTD,
 		BTN_FXL,
 		BTN_START,
-		BTN_FXR},
-
-	// give default mode as keyboard
-	.current_mode = MODE_KEYBOARD};
-
-static int8_t mouse_x = 0;
-static int8_t mouse_y = 0;
-
-static uint16_t gamepad_x = 0;
-static uint16_t gamepad_y = 0;
-
-static uint32_t prev_btn_state = 0;
-
-static float remaining_delta_x = 0.0f;
-static float remaining_delta_y = 0.0f;
+		BTN_FXR}};
 
 static SystemMode current_mode = MODE_KEYBOARD;
 
 // START button protection and macro state
 typedef struct
 {
-	uint32_t press_start_time;     // Time when START was pressed
-	bool is_pressed;                // START button current state
-	bool protection_passed;         // Protection time has passed
-	uint8_t double_click_count;     // Double-click counter for macro
-	uint32_t last_click_time;       // Last click timestamp
-	bool macro_executing;           // Macro is currently executing
-	uint8_t macro_step;             // Current macro step
-	uint32_t macro_step_time;       // Time for macro step delay
+	uint32_t press_start_time, last_click_time, macro_step_time, macro_started, tap_time;
+	uint8_t click_count, macro_step, pending_taps, taps_left;
+	bool is_pressed, consumed, macro_executing, tap_held;
 } StartButtonState;
 
-static StartButtonState start_state = {
-	.press_start_time = 0,
-	.is_pressed = false,
-	.protection_passed = false,
-	.double_click_count = 0,
-	.last_click_time = 0,
-	.macro_executing = false,
-	.macro_step = 0,
-	.macro_step_time = 0
-};
+static StartButtonState start_state;
 
-#define DOUBLE_CLICK_INTERVAL_MS 300  // Double-click detection interval
-#define MACRO_TRIGGER_CLICKS 3        // 3 clicks to trigger macro
-#define MACRO_STEP_DELAY_MS 50        // Delay between macro steps
+#define START_MASK (1u << 5)
+#define START_INDEX 5
+#define CLICK_INTERVAL_MS 300
+#define MACRO_TRIGGER_CLICKS 3
+#define MACRO_STEP_DELAY_MS 50
+#define MACRO_STEP_TIMEOUT_MS 200
+#define MACRO_TIMEOUT_MS 1000
+#define TAP_HOLD_MS 24u
+#define TAP_GAP_MS 12u
+#define MACRO_STEPS 10 // Press and release for trigger and 4 digits
 
 static AnimationState anim_state = {
 	.t = 0,
@@ -209,47 +146,17 @@ const struct
 const uint pattern_count = sizeof(pattern_table) / sizeof(pattern_table[0]);
 
 //--------------------------------------------------------------------+
-// Encoder callbacks
-//---------------------------------------------------------------------
-void encoder_x_callback(EC11_Direction dir, void *user_data)
-{
-	if (current_mode == MODE_GAMEPAD)
-	{
-		gamepad_x = (gamepad_x + dir * GAMEPAD_SENSITIVITY) % 512; // 512 cycle period (2 full rotations)
-	}
-	else
-	{
-		remaining_delta_x += dir * ENCODER_BASE_SENSITIVITY;
-	}
-}
-
-void encoder_y_callback(EC11_Direction dir, void *user_data)
-{
-	dir = (EC11_Direction)(-dir); //Sry for the shit code, becuz i'm too lazy
-	if (current_mode == MODE_GAMEPAD)
-	{
-		gamepad_y = (gamepad_y + dir * GAMEPAD_SENSITIVITY) % 512;
-	}
-	else
-	{
-		remaining_delta_y += dir * ENCODER_BASE_SENSITIVITY;
-	}
-}
-
+// HID tasks
 void hid_task(void);
-static void send_keyboard_report(uint32_t btn);
-static void handle_start_button(void);
-static void update_start_macro(void);
-static uint32_t process_start_button(uint32_t raw_btn_state);
+static void cancel_start_macro(void);
 
 SystemMode load_system_mode(void);
-void save_system_mode(SystemMode mode);
+bool save_system_mode(SystemMode mode);
 
 static void handle_rawhid_response(void);
 static uint32_t read_buttons(void);
 void init_animation(void);
-void update_animation(void);
-void ws2812_update_state(void);
+void update_animation(uint32_t btn_state);
 void update_button_leds(uint32_t btn_state);
 
 //--------------------------------------------------------------------+
@@ -297,49 +204,28 @@ int main(void)
 
 		if (mode_changed && new_mode != current_mode)
 		{
-			current_mode = new_mode;
-			save_system_mode(current_mode); // Persist new mode
+			if (save_system_mode(new_mode)) current_mode = new_mode;
 		}
 	}
 
-	// Initialize encoders
-	ec11_init(&encoder_x, ENCODER_X_PIN_A, ENCODER_X_PIN_B, encoder_x_callback, NULL);
-	ec11_init(&encoder_y, ENCODER_Y_PIN_A, ENCODER_Y_PIN_B, encoder_y_callback, NULL);
+	knob_board_init();
 
 	// Initialize ws2812
 	ws2812_init();
 	remap_init();
-	ws2812_set_brightness(DEFAULT_BRIGHTNESS);
 	init_animation();
 
 	while (1)
 	{
+		knob_board_update(current_mode == MODE_GAMEPAD);
 		tud_task();
 		handle_rawhid_response();
 		led_blinking_task();
-		ec11_update(&encoder_x);
-		ec11_update(&encoder_y);
 		debounce_update(&app.debounce);
 		hid_task();
 
-		// Update animation (only modify the pixel buffer)
-		update_animation();
-
-		// Added: Read button states and update LEDs
-		uint32_t btn_state = read_buttons();
-		update_button_leds(btn_state);
-
-		// Unified update of the DMA buffer
-		ws2812_update_buffer();
-
-		// Start transfer (if DMA is idle)
-		if (!ws2812_is_busy())
-		{
-			ws2812_start_transfer();
-		}
-
-		// Update DMA state
-		ws2812_update_state();
+		update_animation(read_buttons());
+		ws2812_service();
 	}
 }
 
@@ -355,279 +241,217 @@ static uint32_t read_buttons(void)
 // START Button Protection and Macro Implementation
 //---------------------------------------------------------------------
 
-// Process START button with protection and double-click detection
-static uint32_t process_start_button(uint32_t raw_btn_state)
+static void cancel_start_macro(void)
 {
-	const RemapConfig *config = remap_get_config();
-	const uint32_t current_time = board_millis();
-	const bool start_pressed_now = (raw_btn_state & (1 << 5)) != 0;
-	
-	// Handle START button state transitions
-	if (start_pressed_now && !start_state.is_pressed)
-	{
-		// START button just pressed
-		start_state.is_pressed = true;
-		start_state.press_start_time = current_time;
-		start_state.protection_passed = false;
-		
-		// Double-click detection for macro
-		if (config->start_macro_enabled)
-		{
-			if ((current_time - start_state.last_click_time) < DOUBLE_CLICK_INTERVAL_MS)
-			{
-				start_state.double_click_count++;
-			}
-			else
-			{
-				start_state.double_click_count = 1;
-			}
-			start_state.last_click_time = current_time;
-			
-			// Trigger macro on triple-click
-			if (start_state.double_click_count >= MACRO_TRIGGER_CLICKS)
-			{
-				start_state.macro_executing = true;
-				start_state.macro_step = 0;
-				start_state.macro_step_time = current_time;
-				start_state.double_click_count = 0;
-				return raw_btn_state & ~(1 << 5);
-			}
-		}
-	}
-	else if (!start_pressed_now && start_state.is_pressed)
-	{
-		// START button just released
-		start_state.is_pressed = false;
-		start_state.protection_passed = false;
-	}
-	
-	// Check if protection time has passed
-	if (start_state.is_pressed && !start_state.protection_passed)
-	{
-		uint32_t hold_time = current_time - start_state.press_start_time;
-		if (hold_time >= config->start_protection_ms)
-		{
-			start_state.protection_passed = true;
-		}
-		else
-		{
-			return raw_btn_state & ~(1 << 5);
-		}
-	}
-	
-	return raw_btn_state;
+	// Wait for START release
+	bool pressed = start_state.is_pressed;
+	start_state = (StartButtonState){.is_pressed = pressed, .consumed = pressed};
+	keyboard_dirty = true;
 }
 
-// Execute START macro step by step
-static void update_start_macro(void)
+static uint32_t process_start_button(uint32_t btn)
 {
-	if (!start_state.macro_executing)
-		return;
-	
 	const RemapConfig *config = remap_get_config();
-	const uint32_t current_time = board_millis();
-	
-	if ((current_time - start_state.macro_step_time) < MACRO_STEP_DELAY_MS)
-		return;
-	
-	if (!tud_hid_n_ready(ITF_KEYBOARD))
-		return;
-	
-	uint8_t keycode[6] = {0};
-	
-	switch (start_state.macro_step)
+	uint32_t now = board_millis();
+	bool pressed = (btn & START_MASK) != 0;
+	bool enabled = current_mode == MODE_KEYBOARD && config->start_macro_enabled &&
+		config->start_macro_trigger_key;
+	StartButtonState *s = &start_state;
+
+	// Check timeout even when USB is busy
+	if (s->macro_executing && (now - s->macro_step_time >= MACRO_STEP_TIMEOUT_MS ||
+								now - s->macro_started >= MACRO_TIMEOUT_MS))
+		cancel_start_macro();
+	if (s->taps_left && now - s->tap_time >= MACRO_STEP_TIMEOUT_MS)
 	{
-		case 0: // Press trigger key (any letter/number)
-			keycode[0] = config->start_macro_trigger_key;
-			tud_hid_n_keyboard_report(ITF_KEYBOARD, 0, 0, keycode);
-			break;
-			
-		case 1: // Release trigger key
-			tud_hid_n_keyboard_report(ITF_KEYBOARD, 0, 0, NULL);
-			break;
-			
-		case 2: // Press first digit
-			keycode[0] = HID_KEY_1 - 1 + config->start_macro_password[0];
-			tud_hid_n_keyboard_report(ITF_KEYBOARD, 0, 0, keycode);
-			break;
-			
-		case 3: // Release
-			tud_hid_n_keyboard_report(ITF_KEYBOARD, 0, 0, NULL);
-			break;
-			
-		case 4: // Press second digit
-			keycode[0] = HID_KEY_1 - 1 + config->start_macro_password[1];
-			tud_hid_n_keyboard_report(ITF_KEYBOARD, 0, 0, keycode);
-			break;
-			
-		case 5: // Release
-			tud_hid_n_keyboard_report(ITF_KEYBOARD, 0, 0, NULL);
-			break;
-			
-		case 6: // Press third digit
-			keycode[0] = HID_KEY_1 - 1 + config->start_macro_password[2];
-			tud_hid_n_keyboard_report(ITF_KEYBOARD, 0, 0, keycode);
-			break;
-			
-		case 7: // Release
-			tud_hid_n_keyboard_report(ITF_KEYBOARD, 0, 0, NULL);
-			break;
-			
-		case 8: // Press fourth digit
-			keycode[0] = HID_KEY_1 - 1 + config->start_macro_password[3];
-			tud_hid_n_keyboard_report(ITF_KEYBOARD, 0, 0, keycode);
-			break;
-			
-		case 9: // Release and finish
-			tud_hid_n_keyboard_report(ITF_KEYBOARD, 0, 0, NULL);
-			start_state.macro_executing = false;
-			start_state.macro_step = 0;
-			return;
+		// Keep the new click count
+		s->taps_left = 0;
+		s->tap_held = false;
+		keyboard_dirty = true;
 	}
-	
-	start_state.macro_step++;
-	start_state.macro_step_time = current_time;
+
+	if (!pressed && s->is_pressed)
+	{
+		if (!s->consumed && s->click_count && config->keymap_keyboard[START_INDEX] &&
+			now - s->press_start_time >= config->start_protection_ms)
+			++s->pending_taps;
+		s->is_pressed = s->consumed = false;
+	}
+
+	// Send pending START clicks after the triple-click interval
+	if (s->click_count && now - s->last_click_time >= CLICK_INTERVAL_MS)
+	{
+		s->taps_left = s->pending_taps;
+		s->pending_taps = s->click_count = 0;
+		s->tap_time = now - TAP_GAP_MS;
+		s->tap_held = false;
+	}
+
+	if (pressed && !s->is_pressed)
+	{
+		s->is_pressed = true;
+		s->press_start_time = now;
+		s->consumed = s->macro_executing;
+		if (enabled && !s->consumed)
+		{
+			s->last_click_time = now;
+			if (++s->click_count == MACRO_TRIGGER_CLICKS)
+			{
+				s->pending_taps = s->taps_left = s->click_count = 0;
+				s->tap_held = false;
+				s->consumed = s->macro_executing = true;
+				s->macro_step = 0;
+				s->macro_started = s->macro_step_time = now;
+			}
+		}
+	}
+
+	if (s->consumed || s->click_count || s->taps_left ||
+		now - s->press_start_time < config->start_protection_ms)
+		return btn & ~START_MASK;
+	return btn;
 }
 
-//--------------------------------------------------------------------+
-// Keyboard Report
-//---------------------------------------------------------------------
+static uint8_t modifier_bit(uint8_t key)
+{
+	return key >= 0xe0 && key <= 0xe7 ? (uint8_t)(1u << (key - 0xe0)) : 0;
+}
+
+static bool keyboard_contains(const PhacKeyboardReport *report, uint8_t key)
+{
+	uint8_t bit = modifier_bit(key);
+	return bit ? (report->modifiers & bit) != 0 :
+		memchr(report->keys, key, sizeof(report->keys)) != NULL;
+}
+
+static bool keyboard_add(PhacKeyboardReport *report, uint8_t key)
+{
+	if (!key || keyboard_contains(report, key)) return false;
+	uint8_t bit = modifier_bit(key);
+	if (bit) report->modifiers |= bit;
+	else
+	{
+		uint8_t *slot = memchr(report->keys, 0, sizeof(report->keys));
+		if (!slot) return false;
+		*slot = key;
+	}
+	return true;
+}
+
+// Wait for release if the same key is already pressed
+static bool overlay_key(PhacKeyboardReport *report, uint8_t key, bool held, bool due)
+{
+	if (keyboard_contains(report, key)) return false;
+	if (held)
+	{
+		if (due) return true;
+		keyboard_add(report, key);
+		return false;
+	}
+	if (!due || keyboard_contains(&last_keyboard, key)) return false;
+	return keyboard_add(report, key);
+}
+
+static bool update_start_macro(PhacKeyboardReport *report, uint32_t now)
+{
+	if (!start_state.macro_executing) return false;
+	const RemapConfig *config = remap_get_config();
+	unsigned index = start_state.macro_step / 2;
+	uint8_t key = config->start_macro_trigger_key;
+	if (index)
+	{
+		uint8_t digit = config->start_macro_password[index - 1];
+		key = digit ? HID_KEY_KEYPAD_1 + digit - 1 : HID_KEY_KEYPAD_0;
+	}
+	return overlay_key(report, key, (start_state.macro_step & 1) != 0,
+		now - start_state.macro_step_time >= MACRO_STEP_DELAY_MS);
+}
 
 static void send_keyboard_report(uint32_t btn)
 {
-	if (!tud_hid_n_ready(ITF_KEYBOARD))
-		return;
-
-	static uint32_t prev_btn_state = 0;
-	if (btn == prev_btn_state)
-		return;
-	prev_btn_state = btn;
-
-	uint8_t keycode[6] = {0};
-	uint8_t key_cnt = 0;
-	// fix for under c99,do not use static const
-
+	if (!tud_hid_n_ready(ITF_KEYBOARD)) return;
 	const RemapConfig *config = remap_get_config();
+	PhacKeyboardReport report = {0};
+	for (unsigned i = 0; i < BUTTON_COUNT; ++i)
+		if (btn & (1u << i)) keyboard_add(&report, config->keymap_keyboard[i]);
 
-	for (int i = 0; i < BUTTON_COUNT && key_cnt < 6; i++)
+	uint32_t now = board_millis();
+	bool advance = update_start_macro(&report, now);
+	bool replay = start_state.taps_left && overlay_key(&report, config->keymap_keyboard[START_INDEX],
+		start_state.tap_held, now - start_state.tap_time >= (start_state.tap_held ? TAP_HOLD_MS : TAP_GAP_MS));
+	bool force = knob_keyboard_merge_n(report.keys, sizeof(report.keys));
+	if (!advance && !replay && !force && !keyboard_dirty &&
+		!memcmp(&last_keyboard, &report, sizeof(report))) return;
+	if (!tud_hid_n_report(ITF_KEYBOARD, 0, &report, sizeof(report))) return;
+
+	last_keyboard = report;
+	keyboard_dirty = false;
+	knob_keyboard_sent();
+	if (replay)
 	{
-		if (btn & (1 << i))
+		start_state.tap_time = now;
+		if (start_state.tap_held) --start_state.taps_left;
+		start_state.tap_held = !start_state.tap_held;
+	}
+	if (advance)
+	{
+		start_state.macro_step_time = now;
+		if (++start_state.macro_step == MACRO_STEPS)
 		{
-			keycode[key_cnt++] = config->keymap_keyboard[i];
+			start_state.macro_executing = false;
+			start_state.macro_step = 0;
 		}
 	}
-	tud_hid_n_keyboard_report(ITF_KEYBOARD, 0, 0, key_cnt ? keycode : NULL);
 }
 
 static void handle_keyboard_mouse_mode(uint32_t btn_state)
 {
-	// Process START button with protection and handle macro
-	update_start_macro();
-	
-	// If macro is executing, skip normal keyboard report
-	if (start_state.macro_executing)
-		return;
-	
-	// Apply START button protection
-	btn_state = process_start_button(btn_state);
-	
-	send_keyboard_report(btn_state);
+	send_keyboard_report(process_start_button(btn_state));
 
-	int8_t step_x = 0;
-	int8_t step_y = 0;
-
-	// X-axis processing
-	if (fabsf(remaining_delta_x) >= 1.0f)
-	{
-		const float ideal_step = remaining_delta_x / SMOOTHING_FACTOR;
-		int8_t quantized_step = (int8_t)roundf(ideal_step);
-
-		if (fabsf(quantized_step) > fabsf(remaining_delta_x))
-		{
-			quantized_step = (remaining_delta_x > 0) ? 1 : -1;
-		}
-
-		remaining_delta_x -= quantized_step;
-		step_x = quantized_step * MOUSE_SENSITIVITY_MULTIPLIER;
-	}
-
-	// Y-axis processing
-	if (fabsf(remaining_delta_y) >= 1.0f)
-	{
-		const float ideal_step = remaining_delta_y / SMOOTHING_FACTOR;
-		int8_t quantized_step = (int8_t)roundf(ideal_step);
-
-		if (fabsf(quantized_step) > fabsf(remaining_delta_y))
-		{
-			quantized_step = (remaining_delta_y > 0) ? 1 : -1;
-		}
-
-		remaining_delta_y -= quantized_step;
-		step_y = quantized_step * MOUSE_SENSITIVITY_MULTIPLIER;
-	}
-
-	if ((step_x != 0 || step_y != 0) && tud_hid_n_ready(ITF_MOUSE))
-	{
-		tud_hid_n_mouse_report(ITF_MOUSE, 0, 0x00, step_x, step_y, 0, 0);
-	}
+	int8_t frame[4];
+	if (tud_hid_n_ready(ITF_MOUSE) && knob_mouse_peek(frame) &&
+		tud_hid_n_mouse_report(ITF_MOUSE, 0, 0, frame[0], frame[1], frame[2], frame[3]))
+		knob_mouse_sent(frame);
 }
 
 static void handle_gamepad_mode(uint32_t btn_state)
 {
+	btn_state = process_start_button(btn_state);
 	uint32_t gamepad_buttons = 0;
-	// fix for under c99,do not use static const
-
 	const RemapConfig *config = remap_get_config();
 	for (int i = 0; i < BUTTON_COUNT; i++)
 	{
-		if (btn_state & (1 << i))
+		if ((btn_state & (1u << i)) && config->keymap_gamepad[i] < 32)
 		{
-			gamepad_buttons |= (1 << config->keymap_gamepad[i]);
+			gamepad_buttons |= (1u << config->keymap_gamepad[i]);
 		}
 	}
 
-	// Map encoder positions to gamepad axes  
-	int16_t mapped_x = (int16_t)gamepad_x * 255 / 256 - 255;
-	int16_t mapped_y = (int16_t)gamepad_y * 255 / 256 - 255;
+	int8_t axis_x, axis_y;
+	knob_gamepad_axes(&axis_x, &axis_y);
 
-	int8_t axis_x = (int8_t)(mapped_x);
-	int8_t axis_y = (int8_t)(mapped_y);
-
-	if (tud_hid_n_ready(ITF_GAMEPAD))
-	{
-		tud_hid_n_gamepad_report(ITF_GAMEPAD, 0,
-								 axis_x, // X
-								 axis_y, // Y
-								 0,		 // Z
-								 0,		 // Rz
-								 0,		 // Rx
-								 0,		 // Ry
-								 0,		 // Hat
-								 gamepad_buttons);
-	}
+	if (tud_hid_n_ready(ITF_GAMEPAD) &&
+		tud_hid_n_gamepad_report(ITF_GAMEPAD, 0, axis_x, axis_y, 0, 0, 0, 0, 0, gamepad_buttons))
+		knob_gamepad_sent(axis_x, axis_y);
 }
 
 static void handle_rawhid_response(void)
 {
-	if (send_response && tud_hid_n_ready(ITF_GENERIC))
+	if (!reply_count || !tud_hid_n_ready(ITF_GENERIC)) return;
+	// Windows requires a full 64-byte report
+	if (tud_hid_n_report(ITF_GENERIC, 0, replies[reply_head], sizeof(replies[0])))
 	{
-		tud_hid_n_report(ITF_GENERIC, 0, received_data, received_size);
-
-		// Clear the buffer
-		memset(received_data, 0, sizeof(received_data));
-		received_size = 0;
-		send_response = false;
+		reply_head = (reply_head + 1) % REPLY_COUNT;
+		--reply_count;
 	}
 }
 
 void hid_task(void)
 {
-	static uint32_t start_ms = 0;
-	const uint32_t current_time = board_millis();
-
-	if (current_time - start_ms < MAIN_LOOP_INTERVAL_MS)
-		return;
-	start_ms = current_time;
+	static uint32_t last_us;
+	uint32_t now = time_us_32();
+	if (now - last_us < 1000) return;
+	last_us = (now - last_us < 2000) ? last_us + 1000 : now;
 
 	const uint32_t btn_state = read_buttons();
 
@@ -638,6 +462,16 @@ void hid_task(void)
 		return;
 	}
 
+	// Release keys and buttons from the previous mode
+	static const PhacKeyboardReport released = {0};
+	if (release_keyboard && tud_hid_n_ready(ITF_KEYBOARD) &&
+		tud_hid_n_report(ITF_KEYBOARD, 0, &released, sizeof(released)))
+		release_keyboard = false;
+	if (release_gamepad && tud_hid_n_ready(ITF_GAMEPAD) &&
+		tud_hid_n_gamepad_report(ITF_GAMEPAD, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+		release_gamepad = false;
+
+	knob_output_tick();
 	switch (current_mode)
 	{
 	case MODE_KEYBOARD:
@@ -654,34 +488,36 @@ void hid_task(void)
 //--------------------------------------------------------------------+
 // Flash storage operations
 //---------------------------------------------------------------------
+#define SYSTEM_BACKUP_OFFSET (PICO_FLASH_SIZE_BYTES - 6 * FLASH_SECTOR_SIZE)
+
 SystemMode load_system_mode(void)
 {
-	const SystemConfig *config = (const SystemConfig *)(XIP_BASE + SYSTEM_CONFIG_OFFSET);
-	if (config->magic == FLASH_CONFIG_MAGIC)
-	{
-		return config->mode;
-	}
-	return MODE_KEYBOARD; // Default mode
+	uint32_t mode;
+	if (config_store_load(SYSTEM_CONFIG_OFFSET, SYSTEM_BACKUP_OFFSET, &mode, sizeof(mode))
+		&& (uint8_t)mode == MODE_GAMEPAD) return MODE_GAMEPAD;
+	return MODE_KEYBOARD;
 }
 
-void save_system_mode(SystemMode mode)
+bool save_system_mode(SystemMode mode)
 {
-	SystemConfig config = {
-		.magic = FLASH_CONFIG_MAGIC,
-		.mode = mode,
-	};
-
-	uint8_t sector[FLASH_SECTOR_SIZE] = {0};
-	memcpy(sector, &config, sizeof(config));
-
-	// Safe flash operations
-	uint32_t ints = save_and_disable_interrupts();
-	flash_range_erase(SYSTEM_CONFIG_OFFSET, FLASH_SECTOR_SIZE);
-	flash_range_program(SYSTEM_CONFIG_OFFSET, sector, FLASH_SECTOR_SIZE);
-	restore_interrupts(ints);
+	const uint32_t value = mode;
+	return config_store_save(SYSTEM_CONFIG_OFFSET, SYSTEM_BACKUP_OFFSET, &value, sizeof(value));
 }
 
-
+static bool switch_mode(uint8_t mode)
+{
+	if (mode != MODE_KEYBOARD && mode != MODE_GAMEPAD) return false;
+	if (mode == current_mode) return true;
+	if (knobs_calibrating() || !save_system_mode((SystemMode)mode)) return false;
+	if (current_mode == MODE_KEYBOARD) release_keyboard = true;
+	else release_gamepad = true;
+	cancel_start_macro();
+	start_state = (StartButtonState){0};
+	current_mode = (SystemMode)mode;
+	knob_output_reset();
+	knob_board_resync();
+	return true;
+}
 
 //--------------------------------------------------------------------+
 // USB HID callbacks
@@ -689,13 +525,30 @@ void save_system_mode(SystemMode mode)
 void tud_mount_cb(void)
 {
 	blink_interval_ms = BLINK_MOUNTED;
+	reply_count = 0;
+	cancel_start_macro();
+	knob_output_reset();
+	knob_board_resync();
 }
-void tud_umount_cb(void) {}
+void tud_umount_cb(void)
+{
+	reply_count = 0;
+	cancel_start_macro();
+	knob_output_reset();
+	knob_board_resync();
+}
 void tud_suspend_cb(bool remote_wakeup_en)
 {
 	(void)remote_wakeup_en;
+	cancel_start_macro();
+	knob_output_reset();
 }
-void tud_resume_cb(void) {}
+void tud_resume_cb(void)
+{
+	keyboard_dirty = true;
+	knob_output_reset();
+	knob_board_resync();
+}
 
 uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t report_id,
 							   hid_report_type_t report_type, uint8_t *buffer,
@@ -716,163 +569,53 @@ void tud_hid_set_report_cb(
 	uint8_t const *buffer,
 	uint16_t bufsize)
 {
-	(void)report_type;
+	if (itf != ITF_GENERIC || report_id || report_type != HID_REPORT_TYPE_OUTPUT ||
+		!bufsize || bufsize > 64 || reply_count == REPLY_COUNT) return;
 
-	if (itf == ITF_GENERIC)
+	// Reserve a response slot before applying changes
+	uint8_t *out = replies[(reply_head + reply_count) % REPLY_COUNT];
+	memset(out, 0, sizeof(replies[0]));
+	++reply_count;
+	out[0] = buffer[0];
+
+	switch (buffer[0])
 	{
-		//get version
-		if (bufsize >= 1 && buffer[0] == 0x81)
+	case 0x81:
+		remap_get_firmware_version(out + 1, 63);
+		break;
+	case 0x82:
+		out[1] = (uint8_t)current_mode;
+		remap_get_raw_config(out + 2, 62);
+		break;
+	case 0x83:
+		if (bufsize >= 2 && buffer[1] == MODE_BOOTLOADER)
 		{
-			received_size = sizeof(received_data);
-			remap_get_firmware_version(received_data, received_size);
-
-			memmove(received_data + 1, received_data, strlen((char*)received_data));
-			received_data[0] = buffer[0]; // Add 0x81 header
-
-			size_t version_len = strlen((char*)received_data + 1);
-			size_t new_size = version_len + 1;
-			if (new_size < sizeof(received_data))
-			{
-				memset(received_data + new_size, 0, sizeof(received_data) - new_size);
-			}
-
-			received_report_id = report_id;
-			received_itf = itf;
-			send_response = true;
+			cancel_start_macro();
+			reset_usb_boot(0, 0);
 			return;
 		}
-		
-		// Check if it is a request configuration command (0x82)
-		if (bufsize >= 1 && buffer[0] == 0x82)
+		out[1] = (bufsize >= 2 && switch_mode(buffer[1])) ? 0 : 1;
+		out[2] = (uint8_t)current_mode;
+		break;
+	case KNOBS_READ:
+	case KNOBS_SAVE:
+	case KNOBS_CALIBRATE:
+		knobs_command(buffer, bufsize, out, time_us_32());
+		if (buffer[0] == KNOBS_SAVE && out[2] == 0) knob_board_resync();
+		break;
+	default:
+	{
+		bool ok = !knobs_calibrating() && remap_process_command(buffer, bufsize);
+		if (ok)
 		{
-			received_size = sizeof(received_data);
-			remap_get_raw_config(received_data, received_size);
-
-			memmove(received_data + 2, received_data, sizeof(RemapConfig));
-			received_data[0] = buffer[0]; // Add 0x82 header
-			received_data[1] = (uint8_t)current_mode; // Add current mode (MODE_KEYBOARD=1 or MODE_GAMEPAD=2)
-
-			size_t new_size = sizeof(RemapConfig) + 2;
-			if (new_size < sizeof(received_data))
-			{
-				memset(received_data + new_size, 0, sizeof(received_data) - new_size);
-			}
-
-			received_report_id = report_id;
-			received_itf = itf;
-			send_response = true;
-			return;
+			if (buffer[0] == 0x01 || buffer[0] == 0x06 || buffer[0] == 0x08 || buffer[0] == 0x09)
+				cancel_start_macro();
+			if (buffer[0] >= 0x03 && buffer[0] <= 0x06) anim_state.pattern_changed = true;
+			knob_board_resync();
 		}
-		
-		// Set device mode command (0x83)
-		if (bufsize >= 2 && buffer[0] == 0x83)
-		{
-			uint8_t new_mode_value = buffer[1];
-			SystemMode new_mode;
-			bool mode_valid = false;
-			if (new_mode_value == 0)
-			{
-				// Enter bootloader mode
-				reset_usb_boot(0, 0);
-				return; // Should not reach here
-			}
-			// Validate mode value
-			else if (new_mode_value == 1)
-			{
-				new_mode = MODE_KEYBOARD;
-				mode_valid = true;
-			}
-			else if (new_mode_value == 2)
-			{
-				new_mode = MODE_GAMEPAD;
-				mode_valid = true;
-			}
-
-			if (mode_valid && new_mode != current_mode)
-			{
-				// Update current mode
-				current_mode = new_mode;
-				
-				// Save to flash
-				save_system_mode(current_mode);
-				
-				// Reset encoder positions for gamepad mode
-				if (current_mode == MODE_GAMEPAD)
-				{
-					gamepad_x = 0;
-					gamepad_y = 0;
-				}
-				else
-				{
-					remaining_delta_x = 0.0f;
-					remaining_delta_y = 0.0f;
-				}
-			}
-
-			// Send response with new mode
-			received_data[0] = buffer[0]; // Echo 0x83
-			received_data[1] = mode_valid ? 0x00 : 0x01; // Status: 0=success, 1=invalid mode
-			received_data[2] = (uint8_t)current_mode; // Current mode after operation
-			received_size = 3;
-
-			if (received_size < sizeof(received_data))
-			{
-				memset(received_data + received_size, 0, sizeof(received_data) - received_size);
-			}
-
-			received_report_id = report_id;
-			received_itf = itf;
-			send_response = true;
-			return;
-		}
-		
-		if(bufsize >= 2)
-		{
-			// Handle key remapping commands
-			bool processed = remap_process_command(buffer, bufsize);
-			
-			// Save the configuration to flash (only if the command was processed successfully)
-			if (processed) {
-				remap_save_config();
-			}
-
-			// Construct response: The first byte is the processing status (0=success, 1=failure)
-			received_data[0] = processed ? 0x00 : 0x01;
-			received_size = 1;
-			
-			// Fill the remaining bytes with 0
-			if (received_size < sizeof(received_data)) {
-				memset(received_data + received_size, 0, sizeof(received_data) - received_size);
-			}
-
-			received_report_id = report_id;
-			received_itf = itf;
-			send_response = true;
-			return;
-		}
-		else
-		{
-			// Original echo logic, but add 0x00 and fill to 64 bytes
-			size_t copy_size = (bufsize <= sizeof(received_data) - 1) ? bufsize : sizeof(received_data) - 1;
-
-			if (copy_size > 0)
-			{
-				memmove(received_data + 1, buffer, copy_size);
-			}
-
-			received_data[0] = 0x00;
-
-			received_size = copy_size + 1;
-
-			if (received_size < sizeof(received_data))
-			{
-				memset(received_data + received_size, 0, sizeof(received_data) - received_size);
-			}
-
-			received_report_id = report_id;
-			received_itf = itf;
-			send_response = true;
-		}
+		out[0] = ok ? 0 : 1;
+		break;
+	}
 	}
 }
 
@@ -904,29 +647,30 @@ void init_animation(void)
 	anim_state.pattern_changed = true;
 }
 
-// Update animation (non-blocking)
-void update_animation(void)
+// Update animation and button LEDs
+void update_animation(uint32_t btn_state)
 {
+	static uint32_t previous_buttons;
 	uint32_t now = time_us_32();
-
-	if ((now - anim_state.last_update) < (UPDATE_INTERVAL_MS * 1000))
+	unsigned hz = remap_get_config()->anim_speed;
+	if (!hz) hz = DEFAULT_ANIM_SPEED;
+	if (hz > 200) hz = 200; // 150 LEDs, about 5 ms per frame
+	bool tick = now - anim_state.last_update >= 1000000u / hz;
+	if (!tick && !anim_state.pattern_changed && btn_state == previous_buttons) return;
+	if (tick)
 	{
-		return;
+		anim_state.last_update = now;
+		if (anim_state.t % 1000 == 0)
+		{
+			anim_state.pattern_index = (anim_state.pattern_index + 1) % pattern_count;
+			anim_state.dir = (rand() >> 30) & 1 ? 1 : -1;
+		}
+		anim_state.t += anim_state.dir;
 	}
-
-	anim_state.last_update = now;
-
-	if (anim_state.t % 1000 == 0)
-	{
-		anim_state.pattern_index = (anim_state.pattern_index + 1) % pattern_count;
-		anim_state.dir = (rand() >> 30) & 1 ? 1 : -1;
-		anim_state.pattern_changed = true;
-	}
-
-	// Update the pixel buffer for all LEDs
+	previous_buttons = btn_state;
+	anim_state.pattern_changed = false;
 	pattern_table[anim_state.pattern_index].pat(anim_state.t);
-	anim_state.t += anim_state.dir;
-
+	update_button_leds(btn_state);
 }
 
 void update_button_leds(uint32_t btn_state)

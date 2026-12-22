@@ -17,7 +17,7 @@ tusb_desc_device_t const desc_device =
 
 				.idVendor = USB_VID,
 				.idProduct = USB_PID,
-				.bcdDevice = 0x0100,
+				.bcdDevice = 0x0120,
 
 				.iManufacturer = 0x01,
 				.iProduct = 0x02,
@@ -36,9 +36,19 @@ uint8_t const *tud_descriptor_device_cb(void)
 //--------------------------------------------------------------------+
 
 // Keyboard HID report descriptor
-uint8_t const desc_hid_keyboard[] =
-		{
-				TUD_HID_REPORT_DESC_KEYBOARD()};
+uint8_t const desc_hid_keyboard[] = {
+	0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, // Generic Desktop, Keyboard
+	0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, // Left Control through Right GUI
+	0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+	0x95, 0x01, 0x75, 0x08, 0x81, 0x01, // Reserved input byte
+	0x05, 0x08, 0x19, 0x01, 0x29, 0x05, // Keyboard LED outputs
+	0x95, 0x05, 0x75, 0x01, 0x91, 0x02,
+	0x95, 0x01, 0x75, 0x03, 0x91, 0x01,
+	0x05, 0x07, 0x19, 0x00, 0x2a, 0xff, 0x00, // Keyboard usage array
+	0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, PHAC_KEY_SLOTS,
+	0x81, 0x00, 0xc0
+};
+_Static_assert(sizeof(PhacKeyboardReport) == PHAC_KEY_SLOTS + 2, "Keyboard report layout");
 
 // Mouse HID report descriptor
 uint8_t const desc_hid_mouse[] =
@@ -113,8 +123,8 @@ char const *string_desc_arr[] =
 				"PHDesign",									// 1: Manufacturer
 				"PHDesign PHAC_V1",					// 2: Product
 				NULL,												// 3: Serial Number (unused)
-				NULL,												// 4: Keyboard Interface (unused)
-				NULL,												// 5: Mouse Interface (unused)
+				"PHAC Keyboard",					// 4: Keyboard
+				"PHAC Mouse",						// 5: Mouse
 				"PHAC Controller",					// 6: Gamepad Interface It's needed to show the ture name
 				"PHDesign PHAC Interface"}; // 7: RAWHID Interface For Button Mapping
 
@@ -142,6 +152,7 @@ uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid)
 			return NULL;
 
 		const char *str = string_desc_arr[index];
+		if (!str) return NULL;
 
 		// Cap at max char
 		chr_count = strlen(str);

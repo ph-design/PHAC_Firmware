@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PH-AC · 编码器示波器</title>
+<style>
+:root{color-scheme:dark;--bg:#101215;--panel:#191c20;--line:#30343a;--muted:#a0a8b3;--x:#62dfca;--y:#ffbd75;--ink:#f1f3f4;--mono:Consolas,"SFMono-Regular",monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+main,header{max-width:1360px;padding:0 4%;margin:auto}
+header,nav,.row,.actions,.switch,.brand,.key,.signal,footer{display:flex;align-items:center}
+header,nav,.row,footer{justify-content:space-between;gap:14px}
+header{height:70px}
+.brand{gap:14px;font-size:16px;font-weight:600}
+.brand strong{font-size:21px;font-weight:760;letter-spacing:-.5px}
+.brand span{border-left:1px solid #464c54;padding-left:14px}
+.top{border-bottom:1px solid var(--line)}
+.actions,.key{gap:10px;flex-wrap:wrap}
+button,a{color:var(--ink);font:inherit;border:1px solid #393e44;border-radius:7px;background:#22262b;display:inline-flex;align-items:center;justify-content:center;gap:7px;cursor:pointer;text-decoration:none;padding:7px 14px;white-space:nowrap}
+button:hover,a:hover{background:#363b42}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,a:focus-visible{outline:2px solid var(--x)}
+.switch{background:#101215;padding:3px;border:1px solid var(--line);border-radius:9px;gap:2px}
+.switch button{background:none;border:none;color:var(--muted);padding:5px 13px;border-radius:6px}
+.switch button.active{background:#353a42;color:#fff;box-shadow:0 1px 3px #0005}
+.switch button:hover{color:white}
+[hidden]{display:none!important}
+.status{font-size:13px;display:flex;align-items:center;gap:9px;color:#ff9982}
+.status:before{content:"";display:block;width:7px;height:7px;border-radius:50%;background:currentColor;box-shadow:0 0 0 4px #ffffff09}
+.status.ok{color:#86e8bc}
+nav{margin:22px 0 16px;flex-wrap:wrap}
+.muted,.hint,footer{font-size:13px;color:var(--muted)}
+.num,.mono,.signal b,.readout{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.mono{color:var(--muted);font-size:13px}
+.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+section{border:1px solid var(--line);border-radius:12px;background:var(--panel);overflow:hidden}
+.card{padding:16px 21px 18px;--accent:var(--x)}
+#Y{--accent:var(--y)}
+.key{font-weight:600;font-size:16px}
+.axis{background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent);font:bold 17px var(--mono);display:inline-grid;place-items:center;width:29px;height:29px;border-radius:7px}
+.signal{gap:6px;color:var(--muted);font:13px var(--mono)}
+.signal b{font-size:13px;font-weight:500;border-radius:4px;padding:3px 8px;color:#a8b0bb;background:#272b30}
+.signal .high{background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--accent)}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);margin-top:17px;gap:8px}
+.metric>div:first-child{color:var(--muted);font-size:13px}
+.num{display:block;font-size:clamp(22px,2.1vw,32px);line-height:1.2;margin-top:4px;letter-spacing:-1px}
+.metric:first-child .num{color:var(--accent)}
+.burst{background:none;border:0;border-top:1px solid var(--line);display:flex;justify-content:space-between;width:100%;color:var(--muted);font-size:12px;margin-top:12px;padding:9px 0 0;border-radius:0;white-space:normal}
+.burst:hover{color:var(--accent);background:none}
+.burst b{color:var(--accent);font-weight:500}
+.scope{margin-top:16px}
+.toolbar{padding:14px 20px;flex-wrap:wrap}
+h2{margin:0;font-size:16px;font-weight:600}
+.small,.switch.small button{font-size:13px}
+.toolbar .switch button{padding:4px 11px;font-family:var(--mono)}
+.tag{color:#bfc7d0;font-size:12px;background:#2d3238;padding:2px 7px;border-radius:4px}
+.plot{background:#111418;border-block:1px solid var(--line);position:relative}
+canvas{display:block;width:100%;cursor:crosshair;touch-action:none}
+#wave{height:clamp(262px,33vh,390px)}
+#overview{height:64px;cursor:ew-resize}
+.over{padding:0 20px 12px;background:#111418;border-top:1px solid #262b32}
+.legend{padding:10px 0 4px}
+#hover{position:absolute;color:#eee;display:none;pointer-events:none;padding:7px 10px;border-radius:5px;border:1px solid #4b5259;background:#15191def;font:13px/1.6 var(--mono);top:7px}
+#cursor{position:absolute;top:0;bottom:29px;border-left:1px dashed #ccd4d9;pointer-events:none;display:none}
+.base{padding:11px 20px;border-top:1px solid var(--line);flex-wrap:wrap}
+.hint{margin:12px 0 0}
+footer{margin:15px 0 28px;flex-wrap:wrap}
+footer a{background:none;border:none;padding:0;color:#bdc6d0}
+#slices{display:flex;gap:6px;flex-wrap:wrap}
+#slices button{font:12px var(--mono);padding:4px 9px;border-radius:5px}
+#slices .selected{border-color:currentColor}
+#slices .X{color:var(--x)} #slices .Y{color:var(--y)}
+#health.bad{color:#ff997c}
+@media(max-width:850px){.cards{grid-template-columns:1fr;gap:10px}.metrics{margin-top:10px}.card{padding:12px 16px}.num{font-size:24px}.brand strong{font-size:18px}.brand{gap:9px;font-size:14px}.brand span{padding-left:9px}.detail{display:none}.toolbar{padding:12px}.toolbar .actions{gap:6px}.switch.small button{padding:5px 9px}.row{gap:9px}nav{margin-top:14px}.over{padding:0 10px 10px}.base{padding:10px 12px}header{height:58px}}
+@media(max-width:480px){header,main{padding-inline:12px}.brand svg{display:none}.switch button,button,a{padding:6px 10px;font-size:13px}.metric>div:first-child{font-size:12px}.num{font-size:22px}.signal{gap:3px}.actions{gap:6px}.status{font-size:12px}.toolbar .switch.small button{font-size:12px;padding:5px 7px}.card{padding:12px}.toolbar .actions{flex-wrap:wrap}.key{gap:7px}.toolbar .key{width:100%}.base .mono{font-size:12px}}
+.lab{display:grid;grid-template-columns:minmax(0,1fr) minmax(330px,35%);margin-bottom:16px}
+.sim{min-width:0;display:flex;flex-direction:column}
+.settings{padding:16px 20px;border-left:1px solid var(--line);min-width:0}
+.settings h2,.sim h2{font-size:16px}
+.settings label,.settings .field,.tools{display:flex;align-items:center;gap:8px}
+.settings .field{justify-content:space-between;margin:10px 0;color:#c3cbd3;font-size:13px}
+select,input[type=number]{color:var(--ink);background:#101317;border:1px solid #40464e;border-radius:6px;padding:5px 7px;font:inherit;min-width:0}
+input[type=range],input[type=checkbox]{accent-color:var(--x);cursor:pointer;margin:0}
+.settings .field span:first-child{min-width:92px}
+.settings input[type=number]{width:68px;text-align:right;font:13px var(--mono);padding-right:3px}
+.field input[type=range]{width:20%;flex:1}
+.settings small{font-size:12px;color:var(--muted)}
+.settings p{font-size:12px;color:var(--muted);line-height:1.6;margin:6px 0 14px}
+.settings select{max-width:68%}
+.settings .checks{border-top:1px solid var(--line);padding-top:12px;margin-bottom:0;gap:10px;justify-content:flex-start;flex-wrap:wrap}
+.compact{padding:4px 10px;font-size:12px}
+.controls{padding:14px 16px;flex-wrap:wrap}
+.stage{flex:1;position:relative;background:#111519;min-height:245px;border-block:1px solid var(--line)}
+#mouse{position:absolute;inset:0;height:100%;cursor:default}
+.timeline{display:flex;align-items:center;gap:9px;padding:10px 16px}
+.timeline input{flex:1;min-width:25px}
+.timeline select,.timeline button{font-size:12px;padding:5px 8px}
+.chartStats{border-top:1px solid var(--line);padding:10px 16px;display:grid;grid-template-columns:1fr 1fr 1fr .85fr 1fr;gap:4px;align-items:center;text-align:right;font:14px/1.6 var(--mono)}
+.chartStats>span{white-space:nowrap}
+.chartStats .muted{font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-size:12px}
+.chartStats .name{text-align:left}
+.simNote{font-size:12px;padding:0 16px 12px;color:var(--muted)}
+.current{color:var(--x)}.baseline{color:var(--y)}
+.settings .buttons{gap:6px;flex-wrap:wrap;display:flex;margin-top:12px}
+.buttons button.active{color:var(--x);border-color:#487c74}
+@media(max-width:970px){.lab{grid-template-columns:1fr}.settings{border-top:1px solid var(--line);border-left:0}.stage{min-height:270px}.settings .field{gap:15px}.chartStats{font-size:13px}}
+@media(max-width:480px){.controls,.settings{padding:12px}.stage{min-height:215px}.timeline{padding:9px;gap:6px}.chartStats{font-size:12px;padding:9px;gap:2px}.timeline .mono{font-size:11px}.chartStats .muted{font-size:11px}.simNote{padding-inline:9px}.settings .field{gap:9px}}
+</style>
+<div class="top"><header>
+<div class="brand"><svg width="34" height="28" viewBox="0 0 34 28" fill="none" stroke="#62dfca" stroke-width="2.6" stroke-linejoin="round"><path d="M1 19H7V5H15V23H23V9H29V17H34"/></svg><strong>PH-AC</strong><span>编码器示波器</span></div>
+<div class="actions"><span id="connection" class="status">连接中</span><span class="mono detail">USB HID · 1 MHz</span></div>
+</header></div>
+<main>
+<nav>
+<div class="actions"><div class="switch"><button id="live">实时采集</button><button id="reference" hidden>返修记录</button></div><span class="muted detail" id="sourceInfo"></span></div>
+<div class="actions">
+<button id="follow" hidden>暂停跟随</button>
+<a id="export" href="/api/capture.csv" download><svg width="16" height="16" stroke="currentColor" stroke-width="1.6" fill="none" viewBox="0 0 18 18"><path d="M9 1v10m-4-4 4 4 4-4M2 11v5h14v-5"/></svg>导出 CSV</a>
+</div>
+</nav>
+<section class="lab">
+  <div class="sim">
+    <div class="row controls">
+      <div class="key"><h2>虚拟鼠标</h2><span class="tag" id="simMode">等待数据</span><button class="compact" id="exitClip" hidden>退出片段</button></div>
+      <div class="switch small"><button id="xy" class="active">XY 轨迹</button><button id="timeGraph">位移曲线</button></div>
+    </div>
+    <div class="stage"><canvas id="mouse" aria-label="原版与调参后的虚拟鼠标位置"></canvas></div>
+    <div class="timeline">
+      <button id="play">回放</button><button id="resetMouse">归零</button>
+      <input type="range" id="seek" min="0" max="10000" value="10000" aria-label="模拟时间">
+      <span id="elapsed" class="mono">0.000 s</span>
+      <select id="speed" aria-label="回放速度"><option value=".1">0.1×</option><option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select>
+    </div>
+    <div id="simStats" class="chartStats"></div>
+    <div class="simNote" id="explain"></div>
+  </div>
+  <div class="settings">
+    <div class="row"><h2>去抖与鼠标参数</h2><button id="saveTune" class="compact">导出参数</button></div>
+    <div class="buttons" id="presets"><button class="compact">原机 1.0</button><button class="compact">原始直出</button><button class="compact">稳定判定</button><button class="compact">积分去抖</button><button class="compact">返修机匀速</button><button class="compact">1.2.0_final 出厂</button></div>
+    <label class="field">采样与去抖<select id="filter"><option value="pio">原机 PIO 分频</option><option value="raw">原始正交解码</option><option value="stable">状态稳定时间</option><option value="integrator">A/B 分相积分</option><option value="contact">分相断续补偿</option></select></label>
+    <div id="filterInputs"></div>
+    <p id="hint"></p>
+    <label class="field">位移生成<select id="modeSelect"><option value="v1">1.0.0 · 6 倍插值</option><option value="v11">1.1.0 · 12 倍插值</option><option value="direct">旧版模拟 · 等效 6 倍</option><option value="v120final">1.2.0_final · 实际每步计数</option></select></label>
+    <div id="mouseInputs"></div>
+    <div class="field checks"><label><input type="checkbox" id="invertX">反转 X</label><label><input type="checkbox" id="invertY">反转 Y</label><label><input type="checkbox" id="compare" checked>对比原机</label></div>
+    <p style="margin:12px 0 0">仅网页模拟 · 1 ms 虚拟上报周期 · 不写入设备</p>
+  </div>
+</section>
+<div class="cards"><section id="X" class="card"></section><section id="Y" class="card"></section></div>
+<section class="scope">
+<div class="toolbar row">
+<div class="key"><h2>原始波形</h2><span class="tag" id="mode"></span><span class="mono" id="range"></span><button class="compact" id="playWindow">模拟此窗</button></div>
+<div class="actions"><div id="scales" class="small switch"></div>
+<button class="small" id="prev" title="上一个边沿" aria-label="上一个边沿">←</button><button class="small" id="next" title="下一个边沿" aria-label="下一个边沿">→</button></div>
+</div>
+<div class="plot"><canvas id="wave" aria-label="两路编码器四个 GPIO 的数字电平"></canvas><div id="cursor"></div><div id="hover"></div></div>
+<div class="over">
+<div class="legend row"><span class="muted">活动概览</span><span class="mono" id="times"></span></div>
+<canvas id="overview" aria-label="点击活动概览定位波形"></canvas>
+</div>
+<div class="base row"><div class="actions"><span class="muted">定位片段</span><div id="slices"></div></div><span class="muted" id="count"></span></div>
+</section>
+<p class="hint">回跳统计相邻两次有效变化中，2 ms 内回到原状态的次数。双位跳变指 A、B 在同一采样间隔同时变化。净步数按原始相序计算。</p>
+<footer><span id="health"></span><span class="detail">点击概览定位 · 拖动平移 · 滚轮缩放</span><a href="/api/status" target="_blank" rel="noopener">读取 JSON ↗</a></footer>
+</main>
+<script src="/encoder_sim.js"></script>
+<script src="/mouse_view.js"></script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const fmt=n=>n.toLocaleString('en-US');
+const color=['#62dfca','#ffbd75'], masks=[1,2,1,2], labels=['X · A','X · B','Y · A','Y · B'];
+const scaleList=[[200,'200 µs'],[2000,'2 ms'],[20000,'20 ms'],[200000,'200 ms'],[2000000,'2 s'],[0,'全部']];
+let source='',rows=[],snapshot=null,center=0,scale=2,following=true,sections=[],start=0,end=0,span=0,lo=0,hi=0;
+let dragging=null,auto=true,lastLive=0;
+const clamp=(n,a,b)=>Math.max(a,Math.min(b,n));
+const seconds=t=>(t/1e6).toFixed(6)+' s';
+const bit=(row,ch)=>+(!!(row[1+(ch>>1)]&masks[ch]));
+function upper(t){
+  let i=0,j=rows.length;
+  while(i<j){let m=(i+j)>>1;if(rows[m][0]<=t)i=m+1;else j=m}
+  return i;
+}
+function choose(name,manual=true){
+  source=name; auto=!manual; rows=[];snapshot=null;following=true;sections=[];scale=2;
+  $('mode').textContent='正在读取';
+  $('sourceInfo').textContent='';
+  $('live').classList.toggle('active',source==='live');
+  $('reference').classList.toggle('active',source==='reference');
+  $('follow').hidden=source!=='live';
+  $('export').href='/api/capture.csv?source='+source;
+}
+$('live').onclick=()=>choose('live');
+$('reference').onclick=()=>choose('reference');
+function hold(){following=false;auto=false}
+$('follow').onclick=()=>{if(following)hold();else{following=true;focusLatest()}draw()};
+function focusLatest(){if(rows.length)center=rows.at(-1)[0]-(scaleList[scale][0]||0)*.38}
+function setScale(i){
+  if(i===scale)return;
+  scale=i;
+  if(following&&source==='live')focusLatest();
+  else if(rows.length>1&&scaleList[i][0]){
+    const k=clamp(upper(center),1,rows.length-1);
+    const nearest=k>1&&center-rows[k-1][0]<rows[k][0]-center?rows[k-1][0]:rows[k][0];
+    if(Math.abs(nearest-center)>scaleList[i][0]*.45)center=nearest
+  }
+  draw()
+}
+scaleList.forEach(([us,label],i)=>{
+  const b=document.createElement('button');b.textContent=label;b.onclick=()=>setScale(i);$('scales').append(b)
+});
+function step(delta){
+  if(rows.length<2)return;
+  hold();if(!scaleList[scale][0])scale=2;
+  let i=delta<0?upper(center-.01)-1:upper(center);
+  center=rows[clamp(i,1,rows.length-1)][0];draw()
+}
+$('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);
+function longestRun(axis){
+  let best=null,run=null;
+  for(let i=1;i<rows.length;i++){
+    const p=rows[i-1],r=rows[i],mask=p[axis]^r[axis];
+    if(r[3]!==p[3]||mask===3){run=null;continue}
+    if(!mask)continue;
+    if(!run||run.mask!==mask||r[0]-run.to>50000)run={from:r[0],count:0,mask};
+    run.to=r[0];run.count++;
+    if(!best||run.count>best.count)best=run
+  }
+  return best
+}
+function card(name,data){
+  const pins=name==='X'?'GP9 / GP10':'GP7 / GP8';
+  const metric=(label,value)=>'<div class="metric"><div>'+label+'</div><b class="num">'+value+'</b></div>';
+  const level=(c,v)=>'<b class="'+(v?'high':'')+'">'+c+' '+(data.level==null?'–':v)+'</b>';
+  $(name).innerHTML='<div class="row"><div class="key"><span class="axis">'+name+'</span>编码器 '+name+
+    ' <span class="mono">'+pins+'</span></div><div class="signal">'+level('A',data.level&1)+level('B',data.level>>1)+'</div></div>'+
+    '<div class="metrics">'+metric('状态变化',fmt(data.changes))+metric('净步数',(data.net>0?'+':'')+fmt(data.net))+
+    metric('回跳 ≤2 ms',fmt(data.returns_2ms))+metric('双位跳变',fmt(data.invalid))+'</div>'
+  const run=longestRun(name==='X'?1:2);
+  if(run&&run.count>1){
+    const b=document.createElement('button'),dt=run.to-run.from;
+    b.className='burst';
+    b.innerHTML='<span>最长连续翻转 · '+(run.mask===1?'A':'B')+' 相　'+run.count+' 次 / '+(dt/1000).toFixed(3)+' ms</span><b>定位 ↗</b>';
+    b.title='另一相保持不变，相邻变化间隔不超过 50 ms';
+    b.onclick=()=>{hold();center=(run.to+run.from)/2;scale=scaleList.findIndex(([us])=>us>dt*1.05||!us);draw()};
+    $(name).append(b)
+  }
+}
+function groupEdges(){
+  sections=[];let g;
+  for(let i=1;i<rows.length;i++){
+    const [t,x,y,s]=rows[i],p=rows[i-1];
+    if(s!==p[3]){g=null;continue}
+    const name=x!==p[1]?(y!==p[2]?'XY':'X'):'Y';
+    if(!g||t-g.to>500000){g={from:t,to:t,name,first:i,last:i};sections.push(g)}
+    if(g.name!==name)g.name='XY';
+    g.to=t;g.last=i
+  }
+  const box=$('slices');box.replaceChildren();
+  if(!sections.length)box.textContent='等待旋转';
+  sections.slice(-8).forEach((g,i)=>{
+    const b=document.createElement('button');b.className=g.name;
+    b.textContent=g.name+' '+(i+1);b.title=seconds(g.from)+' — '+seconds(g.to);
+    b.onclick=()=>{hold();focusGroup(g);draw()};box.append(b)
+  })
+}
+function focusGroup(g){
+  // Show the first cluster of transitions rather than empty space during a pause.
+  scale=2;center=g.from+8000
+}
+function frame(canvas){
+  const d=devicePixelRatio||1,w=canvas.clientWidth,h=canvas.clientHeight;
+  if(canvas.width!==Math.round(d*w)||canvas.height!==Math.round(d*h)){canvas.width=Math.round(d*w);canvas.height=Math.round(d*h)}
+  const c=canvas.getContext('2d');c.setTransform(d,0,0,d,0,0);c.clearRect(0,0,w,h);c.font='12px Consolas, monospace';
+  return [c,w,h]
+}
+function chart(){
+  const [c,w,h]=frame($('wave')),left=w<600?58:84,right=w-20,dy=(h-35)/4,n=w<420?2:w<720?4:w<1100?6:10;
+  const px=t=>left+(t-start)/span*(right-left);
+  const first=Math.max(0,upper(start)-1),past=upper(end);
+  c.fillStyle='#8e9aa6';c.strokeStyle='#272d33';c.lineWidth=1;
+  for(let i=0;i<=n;i++){
+    const x=left+(right-left)*i/n;
+    c.beginPath();c.moveTo(x+.5,0);c.lineTo(x+.5,h-29);c.stroke();
+    c.textAlign=i===n?'right':i?'center':'left';
+    const unit=span<1000?1:span<1000000?1000:1000000;
+    c.fillText(+(span*i/n/unit).toFixed(3)+(unit===1?' µs':unit===1000?' ms':' s'),x,h-10)
+  }
+  c.textAlign='left';
+  for(let k=0;k<4;k++){
+    const y=v=>8+dy*(k+(v ? .2 : .78));
+    c.fillStyle=color[k>>1];c.fillText(labels[k],w<600?10:20,y(1)+dy*.29+4);
+    c.fillStyle='#272d33';
+    for(const v of [0,1])c.fillRect(left,y(v),right-left,1);
+    if(!rows.length)continue;
+    c.strokeStyle=color[k>>1];c.lineWidth=1.8;c.lineJoin='round';c.beginPath();
+    let v=bit(rows[first],k);c.moveTo(Math.max(left,px(rows[first][0])),y(v));
+    for(let i=first+1;i<past;i++){
+      const a=bit(rows[i],k),x=px(rows[i][0]);
+      if(rows[i][3]!==rows[i-1][3])c.moveTo(x,y(a));
+      else if(a!==v){c.lineTo(x,y(v));c.lineTo(x,y(a))}
+      v=a
+    }
+    c.lineTo(right,y(v));c.stroke()
+  }
+  const nChanges=Math.max(0,past-Math.max(1,upper(start)));
+  $('count').textContent='窗口内 '+fmt(nChanges)+' 次变化';
+  $('playWindow').disabled=!nChanges;
+  $('range').textContent='起点 '+seconds(start);
+}
+function overview(){
+  const [c,w,h]=frame($('overview')),mid=h/2,bins=Math.max(1,Math.floor(w/3));
+  const counts=[new Uint32Array(bins),new Uint32Array(bins)];
+  let max=1;
+  for(let i=1;i<rows.length;i++){
+    let idx=clamp(Math.floor((rows[i][0]-lo)/(hi-lo)*bins),0,bins-1);
+    if(rows[i][3]!==rows[i-1][3])continue;
+    for(let k=0;k<2;k++)if(rows[i][k+1]!==rows[i-1][k+1])max=Math.max(max,++counts[k][idx])
+  }
+  c.fillStyle='#343a41';c.fillRect(0,mid,w,1);
+  counts.forEach((values,k)=>{c.fillStyle=color[k];values.forEach((v,i)=>{
+    if(v)c.fillRect(i*w/bins,mid,2,(k?1:-1)*Math.max(2,(mid-3)*Math.sqrt(v/max)))
+  })});
+  if(rows.length>1){
+    const a=clamp((start-lo)/(hi-lo)*w,0,w-3),b=clamp((end-lo)/(hi-lo)*w,a+3,w);
+    c.fillStyle='#0c101437';c.fillRect(0,0,a,h);c.fillRect(b,0,w-b,h);
+    c.fillStyle='#ffffff1a';c.fillRect(a,0,b-a,h);c.strokeStyle='#e5edf3';c.lineWidth=1;c.strokeRect(a+.5,.5,b-a-1,h-1)
+  }
+  $('times').textContent=rows.length>1?(lo/1e6).toFixed(3)+' — '+(hi/1e6).toFixed(3)+' s':'—'
+}
+function draw(){
+  if(!snapshot)return;
+  const live=source==='live';
+  $('follow').textContent=following?'暂停跟随':'恢复跟随';
+  $('mode').textContent=live?(following?'跟随最新边沿':'定位查看'):'记录回放';
+  Array.from($('scales').children).forEach((b,i)=>b.classList.toggle('active',scale===i));
+  lo=rows.length>1?Math.max(rows[0][0],rows[1][0]-20000):0;
+  hi=rows.length>1?rows.at(-1)[0]+20000:20000;
+  span=scaleList[scale][0]||hi-lo;
+  if(!scaleList[scale][0])center=(lo+hi)/2;
+  center=clamp(center,lo,hi);start=Math.max(0,center-span/2);end=start+span;
+  Array.from($('slices').children).forEach((b,i)=>{
+    const g=sections.slice(-8)[i];b.classList.toggle('selected',g.to>=start&&g.from<=end)
+  });
+  chart();overview()
+}
+function locate(e){
+  const r=$('overview').getBoundingClientRect();hold();
+  if(!scaleList[scale][0])scale=2;
+  center=lo+clamp((e.clientX-r.left)/r.width,0,1)*(hi-lo);draw()
+}
+$('overview').onpointerdown=e=>{$('overview').setPointerCapture(e.pointerId);locate(e)};
+$('overview').onpointermove=e=>{if($('overview').hasPointerCapture(e.pointerId))locate(e)};
+const wave=$('wave');
+wave.onwheel=e=>{e.preventDefault();hold();setScale(clamp(scale+Math.sign(e.deltaY),0,scaleList.length-1))};
+wave.onpointerdown=e=>{wave.setPointerCapture(e.pointerId);dragging=[e.clientX,center]};
+wave.onpointerup=wave.onpointercancel=()=>dragging=null;
+wave.onpointerleave=()=>{$('cursor').style.display=$('hover').style.display='none'};
+wave.onpointermove=e=>{
+  const r=wave.getBoundingClientRect(),left=r.width<600?58:84,len=r.width-left-20;
+  if(dragging){hold();center=dragging[1]-(e.clientX-dragging[0])/len*span;draw()}
+  const x=clamp(e.clientX-r.left,left,left+len),t=Math.round(start+(x-left)/len*span);
+  const i=upper(t)-1;
+  if(i<0)return wave.onpointerleave();
+  const a=rows[i],c=$('cursor'),h=$('hover');
+  c.style.display=h.style.display='block';c.style.left=x+'px';h.style.left=clamp(x+10,2,r.width-192)+'px';
+  h.innerHTML=seconds(t)+'<br>X A'+(a[1]&1)+' B'+(a[1]>>1)+' · Y A'+(a[2]&1)+' B'+(a[2]>>1)+
+    (i>1&&a[3]===rows[i-1][3]?'<br>Δt '+fmt(a[0]-rows[i-1][0])+' µs':'')
+};
+function connection(ok,text){$('connection').textContent=text;$('connection').classList.toggle('ok',ok)}
+async function poll(){
+  try{
+    const name=source||'live',id=snapshot?.id||'',after=snapshot?.total||0;
+    const r=await fetch('/api/events?source='+name+'&after='+after+'&id='+id);
+    if(!r.ok)throw Error('HTTP '+r.status);
+    const d=await r.json();
+    connection(d.connected,d.connected?'设备在线':'设备离线');
+    $('reference').hidden=!d.reference;
+    if(!source){choose(d.reference&&d.live.total<=1?'reference':'live',false);lastLive=d.live.total}
+    if(auto&&source==='reference'&&d.live.total>1&&d.live.total!==lastLive)choose('live');
+    lastLive=d.live.total;
+    if(name!==source||id!==(snapshot?.id||''))return;
+    const first=!snapshot||snapshot.id!==d[name].id;
+    snapshot=d[name];
+    const tr=d.live.transport;
+    $('health').textContent=tr?'实时链路　丢包 '+tr.lost+'　丢弃 '+tr.dropped+'　停顿 '+tr.stalls+'　·　'+(d.live.us/1e6).toFixed(1)+' s':'等待 PHR1 数据流';
+    $('health').classList.toggle('bad',!!(tr&&(tr.lost||tr.dropped||tr.stalls)));
+    if(d.reset||d.rows.length||first){
+      rows=d.reset?d.rows:rows.concat(d.rows).slice(-snapshot.retained);
+      for(const n of ['X','Y'])card(n,snapshot.axes[n]);
+      $('sourceInfo').textContent=(name==='live'?'本次连接':'已保存')+' · '+fmt(snapshot.axes.X.changes+snapshot.axes.Y.changes)+' 次变化'+
+        (snapshot.retained<snapshot.total?' · 仅保留最近 '+fmt(snapshot.retained)+' 条':'');
+      groupEdges();
+      if(name==='reference'&&first&&sections.length)focusGroup(sections[0]);
+      else if(following)focusLatest();
+      draw()
+    }
+    mouseView.update(rows,source,snapshot,first);
+  }catch(err){connection(false,'服务未连接');console.error(err)}
+  finally{setTimeout(poll,source==='live'?45:250)}
+}
+const mouseView=initMouseView();
+$('playWindow').onclick=()=>{
+  hold();
+  const from=Math.max(0,upper(start)-1);
+  const selected=rows.slice(from,upper(end));
+  if(selected.length<2)return;
+  selected[0]=[Math.max(Math.round(start),selected[0][0]),...selected[0].slice(1)];
+  mouseView.clip(selected);
+  $('mouse').scrollIntoView({block:'center'});
+};
+window.addEventListener('resize',draw);poll();
+</script>
+</html>

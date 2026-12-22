@@ -1,6 +1,14 @@
 #ifndef USB_DESCRIPTORS_H_
 #define USB_DESCRIPTORS_H_
 
+#include <stdint.h>
+
+// 7 buttons, 1 macro key and 2 knob keys
+enum { PHAC_KEY_SLOTS = 10 };
+typedef struct {
+	uint8_t modifiers, reserved, keys[PHAC_KEY_SLOTS];
+} PhacKeyboardReport;
+
 //--------------------------------------------------------------------+
 // Macro Constants
 //--------------------------------------------------------------------+
